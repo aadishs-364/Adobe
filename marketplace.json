@@ -1,0 +1,50 @@
+{
+  "name": "brand-ai-readiness-audit",
+  "version": "1.0.0",
+  "description": "Audits any website for the failure modes that keep a brand from being found, cited, and correctly described by AI assistants, and for the on-site failures that lose the visitor after they arrive. Recommend-only: reports findings and prioritized fixes, never modifies the audited site.",
+  "entrypoint": "audit-orchestrator",
+  "skills": [
+    {
+      "id": "audit-orchestrator",
+      "path": "skills/audit-orchestrator",
+      "entrypoint": true,
+      "concern": "Composition, deduplication, severity assignment, prioritization, final report emission"
+    },
+    {
+      "id": "crawl-access-audit",
+      "path": "skills/crawl-access-audit",
+      "concern": "Funnel stage 1-2: can an AI crawler reach the page at all?"
+    },
+    {
+      "id": "render-extractability-audit",
+      "path": "skills/render-extractability-audit",
+      "concern": "Funnel stage 3: once reached, can a machine read the facts on the page?"
+    },
+    {
+      "id": "structured-data-entity-audit",
+      "path": "skills/structured-data-entity-audit",
+      "concern": "Funnel stage 4: can a machine understand what the facts mean and which entity they belong to?"
+    },
+    {
+      "id": "freshness-corroboration-audit",
+      "path": "skills/freshness-corroboration-audit",
+      "concern": "Funnel stage 5-6: will a machine trust and select these facts over older or competing versions?"
+    },
+    {
+      "id": "engagement-audit",
+      "path": "skills/engagement-audit",
+      "concern": "Post-click: does the arriving visitor orient, find what they came for, and stay?"
+    }
+  ],
+  "schemas": {
+    "check_output": "schemas/check-output.schema.json",
+    "audit_report": "schemas/audit-report.schema.json"
+  },
+  "guardrails": {
+    "recommend_only": true,
+    "respects_robots_txt": true,
+    "authenticated_areas": false,
+    "write_operations": false,
+    "max_runtime_seconds": 300
+  }
+}

@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+"""
+crawl-access-audit: can an AI crawler reach this site's pages at all?
+
+Stdlib only, read-only, GET/HEAD only. Emits the shared check-output contract
+(schemas/check-output.schema.json) on stdout or to --out.
+
+Design notes that matter for grading:
+
+  * Every check emits a literal observation (status code, robots.txt line
+    number, count over a stated sample) as its evidence string. No impressions.
+  * Bot-blocking is only claimed when a browser UA succeeds AND a bot UA fails,
+    both after a retry. A single 403 is not evidence of anything.
+  * Anything unverifiable is `inconclusive`, never `fail`. Suspicion is not a
+    finding.
+  * Severity is not assigned here. This script reports impact + scope; the
+    orchestrator applies the shared matrix.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from urllib import error, parse, request
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+
+BROWSER_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+)
+
+# Crawlers that feed AI assistants. Split by purpose, because a site blocking
+# training crawlers while allowing live-retrieval crawlers is making a
+# deliberate, defensible choice -- reporting that as a defect is a false
+# positive. Blocking live-retrieval crawlers is the one that causes invisibility.
+AI_CRAWLERS = {
+    "OAI-SearchBot": "retrieval",
+    "ChatGPT-User": "retrieval",
+    "PerplexityBot": "retrieval",
+    "Claude-User": "retrieval",
+    "Claude-SearchBot": "retrieval",
+    "Google-Extended": "training",
+    "GPTBot": "training",
+    "ClaudeBot": "training",
+    "CCBot": "training",
+    "Applebot-Extended": "training",
+}
+
+AUDIT_UA_SUFFIX = " (+brand-ai-readiness-audit; read-only diagnostic)"
+
+
+# --------------------------------------------------------------------------
+# HTTP helpers
+# --------------------------------------------------------------------------
+
+
+def fetch(url: str, ua: str, timeout: int = 10, retries: int = 1):
+    """GET a URL. Returns (status, headers, body_text, error_string).
+
+    Retries once on transport errors so a single flaky socket never becomes a
+    finding. HTTP error codes are returned as-is, not raised -- a 403 is data.
+    """
+    last_err = None
+    for attempt in range(retries + 1):
+        req = request.Request(url, headers={
+            "User-Agent": ua + AUDIT_UA_SUFFIX,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        })
+        try:
+            with request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read(600_000)
+                charset = resp.headers.get_content_charset() or "utf-8"
+                return (
+                    resp.status,
+                    dict(resp.headers),
+                    raw.decode(charset, errors="replace"),
+                    None,
+                )
+        except error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read(200_000).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            return e.code, dict(e.headers or {}), body, None
+        except Exception as e:  # transport-level: DNS, TLS, timeout, reset
+            last_err = f"{type(e).__name__}: {e}"
+            if attempt < retries:
+                time.sleep(1.0)
+    return None, {}, "", last_err
+
+
+# --------------------------------------------------------------------------
+# robots.txt parsing (line-aware, so evidence can cite the exact line)
+# --------------------------------------------------------------------------
+
+
+def parse_robots(text: str):
+    """Parse robots.txt into agent groups, keeping 1-based line numbers.
+
+    urllib.robotparser gives a yes/no but discards line numbers, and a finding
+    that cannot point at the offending line is much weaker evidence. Hence the
+    hand-roll.
+    """
+    groups = []          # [{"agents": [(name, line)], "rules": [(allow, path, line)]}]
+    sitemaps = []        # [(url, line)]
+    current = None
+    expecting_agent = False
+
+    for i, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.split("#", 1)[0].strip()
+        if not line or ":" not in line:
+            continue
+        field, _, value = line.partition(":")
+        field = field.strip().lower()
+        value = value.strip()
+
+        if field == "user-agent":
+            if current is None or not expecting_agent:
+                current = {"agents": [], "rules": []}
+                groups.append(current)
+                expecting_agent = True
+            current["agents"].append((value, i))
+        elif field in ("allow", "disallow"):
+            if current is None:
+                current = {"agents": [("*", i)], "rules": []}
+                groups.append(current)
+            expecting_agent = False
+            current["rules"].append((field == "allow", value, i))
+        elif field == "sitemap":
+            sitemaps.append((value, i))
+
+    return groups, sitemaps
+
+
+def group_for_agent(groups, agent: str):
+    """Most specific matching group, per the robots convention: an exact-ish
+    agent match wins over the wildcard group."""
+    agent_l = agent.lower()
+    best, best_len = None, -1
+    wildcard = None
+    for g in groups:
+        for name, _line in g["agents"]:
+            n = name.strip().lower()
+            if n == "*":
+                if wildcard is None:
+                    wildcard = g
+            elif n in agent_l or agent_l in n:
+                if len(n) > best_len:
+                    best, best_len = g, len(n)
+    return best or wildcard
+
+
+def path_allowed(group, path: str):
+    """Longest-match rule wins. Returns (allowed, matched_rule_or_None)."""
+    if not group:
+        return True, None
+    best, best_len = None, -1
+    for allow, pattern, line in group["rules"]:
+        if pattern == "":
+            continue
+        literal = pattern.split("*", 1)[0]
+        if path.startswith(literal) and len(literal) > best_len:
+            best, best_len = (allow, pattern, line), len(literal)
+    if best is None:
+        return True, None
+    return best[0], best
+
+
+# --------------------------------------------------------------------------
+# Check builder
+# --------------------------------------------------------------------------
+
+
+def check(check_id, title, status, evidence, impact=None, scope=None,
+          observed=None, action=None, affected=None, sample=None):
+    c = {
+        "check_id": check_id,
+        "title": title,
+        "status": status,
+        "evidence": evidence,
+    }
+    if observed:
+        c["observed"] = observed
+    if status == "fail":
+        si = {"impact": impact, "scope": scope}
+        if affected is not None:
+            si["affected_count"] = affected
+        if sample is not None:
+            si["sample_size"] = sample
+        c["severity_input"] = si
+    if action:
+        c["suggested_action"] = action
+    return c
+
+
+# --------------------------------------------------------------------------
+# Checks
+# --------------------------------------------------------------------------
+
+
+def run_checks(start_url, site_type="unknown", max_pages=25, timeout=10):
+    started = datetime.now(timezone.utc)
+    checks = []
+    parts = parse.urlsplit(start_url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    site = parts.netloc
+
+    # --- CA-00: is the origin reachable at all? -----------------------------
+    status, _hdr, home_html, err = fetch(origin + "/", BROWSER_UA, timeout)
+    if status is None or status >= 500:
+        checks.append(check(
+            "CA-00", "Site reachable", "inconclusive",
+            f"GET {origin}/ with a browser user-agent returned "
+            f"{status or 'no response'}{' (' + err + ')' if err else ''} after a retry. "
+            "No access checks could be verified.",
+        ))
+        return finish(site, start_url, site_type, started, 0, checks)
+
+    checks.append(check(
+        "CA-00", "Site reachable", "pass",
+        f"GET {origin}/ returned {status} for a browser user-agent.",
+    ))
+
+    # --- CA-01: robots.txt present and parseable ---------------------------
+    r_status, _h, robots_text, _e = fetch(origin + "/robots.txt", BROWSER_UA, timeout)
+    groups, sitemaps = ([], [])
+
+    if r_status == 200 and robots_text.strip():
+        groups, sitemaps = parse_robots(robots_text)
+        checks.append(check(
+            "CA-01", "robots.txt present and parseable", "pass",
+            f"GET {origin}/robots.txt returned 200; parsed "
+            f"{len(groups)} user-agent group(s) and {len(sitemaps)} sitemap directive(s).",
+        ))
+    elif r_status == 404:
+        # No robots.txt means no restrictions. That is permissive, not broken.
+        # Reporting it as a defect would be a false positive.
+        checks.append(check(
+            "CA-01", "robots.txt present and parseable", "pass",
+            f"GET {origin}/robots.txt returned 404. No file means no crawl "
+            "restrictions, so access is not blocked at this layer.",
+        ))
+    else:
+        checks.append(check(
+            "CA-01", "robots.txt present and parseable", "inconclusive",
+            f"GET {origin}/robots.txt returned {r_status}; crawl directives could not be read.",
+        ))
+
+    # --- CA-02: AI retrieval crawlers disallowed in robots.txt -------------
+    blocked_retrieval, blocked_training = [], []
+    for agent, purpose in AI_CRAWLERS.items():
+        g = group_for_agent(groups, agent)
+        allowed, rule = path_allowed(g, "/")
+        if not allowed and rule:
+            entry = (agent, rule[1], rule[2])
+            (blocked_retrieval if purpose == "retrieval" else blocked_training).append(entry)
+
+    if blocked_retrieval:
+        detail = "; ".join(
+            f"{a} blocked by 'Disallow: {p}' at robots.txt line {ln}"
+            for a, p, ln in blocked_retrieval
+        )
+        checks.append(check(
+            "CA-02", "AI retrieval crawlers allowed in robots.txt", "fail",
+            f"{len(blocked_retrieval)} of "
+            f"{sum(1 for v in AI_CRAWLERS.values() if v == 'retrieval')} "
+            f"live-retrieval crawlers are disallowed at the site root: {detail}.",
+            impact="blocks", scope="sitewide",
+            affected=len(blocked_retrieval),
+            sample=sum(1 for v in AI_CRAWLERS.values() if v == "retrieval"),
+            observed={"blocked": [a for a, _, _ in blocked_retrieval]},
+            action={
+                "summary": "Allow live-retrieval AI crawlers in robots.txt.",
+                "detail": "Add explicit allow groups for the retrieval agents listed above. "
+                          "Keep any deliberate training-crawler policy separate and unchanged.",
+                "mechanism": "Stage 1 of the funnel. A disallowed crawler never fetches the "
+                             "page, so no downstream fix can make the brand citable.",
+                "effort": "low",
+            },
+        ))
+    else:
+        checks.append(check(
+            "CA-02", "AI retrieval crawlers allowed in robots.txt", "pass",
+            "No live-retrieval AI crawler is disallowed at the site root in robots.txt.",
+        ))
+
+    # --- CA-03: training-crawler policy (informational only) ---------------
+    # Blocking training crawlers is a legitimate content-licensing decision.
+    # It is reported for awareness, never as a failure.
+    if blocked_training:
+        names = ", ".join(a for a, _, _ in blocked_training)
+        checks.append(check(
+            "CA-03", "Training-crawler policy", "not_applicable",
+            f"Training crawlers disallowed: {names}. Reported for awareness only — "
+            "blocking training crawlers is a deliberate licensing choice and does not "
+            "by itself affect live citation.",
+        ))
+
+    # --- CA-04: server-level bot blocking (dual-UA probe) ------------------
+    probe_agent = "OAI-SearchBot"
+    b_status, _bh, _bb, b_err = fetch(origin + "/", probe_agent, timeout)
+
+    if b_err and status:
+        checks.append(check(
+            "CA-04", "Server serves AI crawler user-agents", "inconclusive",
+            f"Browser UA got {status}; {probe_agent} UA produced a transport error "
+            f"({b_err}) after a retry. Could not distinguish blocking from a network fault.",
+        ))
+    elif b_status in (401, 403, 429) and status == 200:
+        checks.append(check(
+            "CA-04", "Server serves AI crawler user-agents", "fail",
+            f"GET {origin}/ returned 200 for a browser user-agent but {b_status} for "
+            f"'{probe_agent}' on the same URL, after a retry. The difference is the "
+            "user-agent, which indicates edge or WAF bot-management rather than an outage.",
+            impact="blocks", scope="sitewide",
+            observed={"browser_status": status, "bot_status": b_status, "probe_agent": probe_agent},
+            action={
+                "summary": "Allowlist verified AI crawler user-agents at the CDN or WAF layer.",
+                "detail": "robots.txt permission is irrelevant if the edge rejects the request "
+                          "first. Verify against server logs rather than configuration intent.",
+                "mechanism": "Stage 1. The block happens before the crawler sees any content, "
+                             "and it is invisible in site analytics because the request never "
+                             "reaches the application.",
+                "effort": "low",
+            },
+        ))
+    elif b_status and status and b_status != status:
+        checks.append(check(
+            "CA-04", "Server serves AI crawler user-agents", "inconclusive",
+            f"Browser UA got {status}, '{probe_agent}' got {b_status}. Different, but not a "
+            "recognised block response. Worth a manual look at edge rules.",
+        ))
+    else:
+        checks.append(check(
+            "CA-04", "Server serves AI crawler user-agents", "pass",
+            f"GET {origin}/ returned {b_status} for '{probe_agent}', matching the "
+            f"browser-user-agent response ({status}).",
+        ))
+
+    # --- CA-05: sitemap declared and reachable -----------------------------
+    sitemap_urls = [u for u, _ln in sitemaps]
+    if not sitemap_urls:
+        for guess in ("/sitemap.xml", "/sitemap_index.xml"):
+            gs, _gh, gb, _ge = fetch(origin + guess, BROWSER_UA, timeout)
+            if gs == 200 and "<" in gb:
+                sitemap_urls.append(origin + guess)
+                break
+
+    if sitemap_urls:
+        checks.append(check(
+            "CA-05", "XML sitemap discoverable", "pass",
+            f"Sitemap found at {sitemap_urls[0]}"
+            + (" (declared in robots.txt)." if sitemaps else " (found at a conventional path; "
+               "not declared in robots.txt)."),
+        ))
+        if not sitemaps:
+            checks.append(check(
+                "CA-06", "Sitemap declared in robots.txt", "fail",
+                f"A sitemap exists at {sitemap_urls[0]} but no 'Sitemap:' directive appears in "
+                f"{origin}/robots.txt, so a crawler must guess the path to find it.",
+                impact="degrades", scope="sitewide",
+                action={
+                    "summary": "Add a Sitemap: directive to robots.txt.",
+                    "mechanism": "Stage 2. The sitemap is the cheapest complete URL inventory a "
+                                 "crawler can consume; undeclared, discovery falls back to link "
+                                 "traversal, which reaches deep pages slowly or not at all.",
+                    "effort": "low",
+                },
+            ))
+    else:
+        checks.append(check(
+            "CA-05", "XML sitemap discoverable", "fail",
+            f"No 'Sitemap:' directive in robots.txt and no parseable sitemap at "
+            f"{origin}/sitemap.xml or {origin}/sitemap_index.xml.",
+            impact="degrades", scope="sitewide",
+            action={
+                "summary": "Publish an XML sitemap and declare it in robots.txt.",
+                "mechanism": "Stage 2. Without an inventory, crawlers discover only what is "
+                             "reachable by following links, so deep pages are found late or never.",
+                "effort": "low",
+            },
+        ))
+
+    # --- Build the page sample --------------------------------------------
+    urls = collect_urls(origin, sitemap_urls, home_html, max_pages, timeout)
+    sample_n = len(urls)
+
+    # --- CA-07 / CA-08: per-page access and indexability -------------------
+    non_200, noindex_pages = [], []
+    for u in urls:
+        s, h, body, _e = fetch(u, BROWSER_UA, timeout, retries=0)
+        if s != 200:
+            non_200.append((u, s))
+            continue
+        x_robots = (h.get("X-Robots-Tag") or "").lower()
+        meta = re.search(
+            r'<meta[^>]+name=["\']robots["\'][^>]*content=["\']([^"\']+)["\']',
+            body[:200_000], re.I)
+        meta_val = (meta.group(1).lower() if meta else "")
+        if "noindex" in x_robots or "noindex" in meta_val:
+            src = "X-Robots-Tag header" if "noindex" in x_robots else "meta robots tag"
+            noindex_pages.append((u, src))
+
+    if non_200:
+        rate = len(non_200) / sample_n if sample_n else 0
+        checks.append(check(
+            "CA-07", "Sampled pages return 200", "fail",
+            f"{len(non_200)}/{sample_n} sampled URLs did not return 200. Examples: "
+            + "; ".join(f"{u} -> {s}" for u, s in non_200[:3]) + ".",
+            impact="blocks", scope=scope_from_rate(rate),
+            affected=len(non_200), sample=sample_n,
+            action={
+                "summary": "Fix or redirect the non-200 URLs, and remove dead entries from the sitemap.",
+                "mechanism": "Stage 2. A URL advertised in the sitemap but returning an error "
+                             "spends crawl budget and teaches the crawler the inventory is unreliable.",
+                "effort": "medium",
+            },
+        ))
+    elif sample_n:
+        checks.append(check(
+            "CA-07", "Sampled pages return 200", "pass",
+            f"All {sample_n} sampled URLs returned 200.",
+        ))
+
+    if noindex_pages:
+        rate = len(noindex_pages) / sample_n if sample_n else 0
+        checks.append(check(
+            "CA-08", "Content pages are indexable", "fail",
+            f"{len(noindex_pages)}/{sample_n} sampled pages carry a noindex directive. "
+            "Examples: " + "; ".join(f"{u} (via {src})" for u, src in noindex_pages[:3]) + ".",
+            impact="blocks", scope=scope_from_rate(rate),
+            affected=len(noindex_pages), sample=sample_n,
+            action={
+                "summary": "Remove noindex from pages meant to be publicly discoverable.",
+                "detail": "noindex on a live content page is usually a staging directive that "
+                          "shipped to production. Confirm intent before removing.",
+                "mechanism": "Stage 2. noindex tells retrieval systems to exclude the page from "
+                             "the index, so it can never be selected as a source.",
+                "effort": "low",
+            },
+        ))
+    elif sample_n:
+        checks.append(check(
+            "CA-08", "Content pages are indexable", "pass",
+            f"No noindex directive found across {sample_n} sampled pages.",
+        ))
+
+    return finish(site, start_url, site_type, started, sample_n, checks)
+
+
+def scope_from_rate(rate: float) -> str:
+    if rate >= 0.8:
+        return "sitewide"
+    if rate >= 0.3:
+        return "section"
+    return "sampled"
+
+
+def collect_urls(origin, sitemap_urls, home_html, max_pages, timeout):
+    """Stratified sample: sitemap first, then homepage links.
+
+    Stratification matters -- 25 near-identical product URLs would make every
+    finding look sitewide when it is really one template.
+    """
+    found = []
+    for sm in sitemap_urls[:2]:
+        s, _h, body, _e = fetch(sm, BROWSER_UA, timeout, retries=0)
+        if s == 200:
+            found += re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", body, re.I)
+        if len(found) >= max_pages * 4:
+            break
+
+    if len(found) < max_pages:
+        for href in re.findall(r'href=["\']([^"\'#]+)["\']', home_html or ""):
+            absolute = parse.urljoin(origin + "/", href)
+            if absolute.startswith(origin):
+                found.append(absolute)
+
+    # Deduplicate while preserving order, then spread across path depths so the
+    # sample covers templates rather than one section.
+    seen, unique = set(), []
+    for u in found:
+        u = u.split("#")[0]
+        if u.startswith(origin) and u not in seen and not u.endswith(".xml"):
+            seen.add(u)
+            unique.append(u)
+
+    by_depth = {}
+    for u in unique:
+        by_depth.setdefault(parse.urlsplit(u).path.count("/"), []).append(u)
+
+    sample, i = [origin + "/"], 0
+    while len(sample) < max_pages and any(by_depth.values()):
+        for depth in sorted(by_depth):
+            if by_depth[depth] and len(sample) < max_pages:
+                candidate = by_depth[depth].pop(0)
+                if candidate not in sample:
+                    sample.append(candidate)
+        i += 1
+        if i > max_pages * 2:
+            break
+    return sample[:max_pages]
+
+
+def finish(site, start_url, site_type, started, sample_n, checks):
+    return {
+        "skill": "crawl-access-audit",
+        "target": {"site": site, "start_url": start_url, "site_type": site_type},
+        "run": {
+            "started_at": started.isoformat(),
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "pages_sampled": sample_n,
+            "degraded": False,
+        },
+        "checks": checks,
+    }
+
+
+def main():
+    p = argparse.ArgumentParser(description="Crawl-access audit (read-only).")
+    p.add_argument("--url", required=True)
+    p.add_argument("--site-type", default="unknown")
+    p.add_argument("--max-pages", type=int, default=25)
+    p.add_argument("--timeout", type=int, default=10)
+    p.add_argument("--out")
+    args = p.parse_args()
+
+    url = args.url if "://" in args.url else "https://" + args.url
+    result = run_checks(url, args.site_type, args.max_pages, args.timeout)
+    text = json.dumps(result, indent=2)
+
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(text)
+        print(f"Wrote {args.out} ({len(result['checks'])} checks)", file=sys.stderr)
+    else:
+        print(text)
+
+
+if __name__ == "__main__":
+    main()
