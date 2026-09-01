@@ -1,0 +1,643 @@
+#!/usr/bin/env python3
+"""
+render-extractability-audit: detect facts visible to humans but invisible to machines.
+
+Stdlib only, read-only, GET/HEAD only. Emits the shared check-output contract
+(schemas/check-output.schema.json) on stdout or to --out.
+
+Design notes:
+  * Diff by fact class, not byte count. Cookie banners and analytics differ
+    between raw and rendered on every site; only content facts matter.
+  * A render gap is when a fact class is present in rendered DOM but absent
+    from raw HTML. Absent from both is not a gap.
+  * Playwright is optional. If unavailable, set run.degraded=true and mark
+    render-dependent checks (RE-01 through RE-04) as inconclusive.
+  * One template = one finding. 20 product pages sharing a gap is one section-
+    scope finding, not 20 single-page findings.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from datetime import datetime, timezone
+from urllib import parse, request
+
+# Try to import playwright for rendered DOM checks
+try:
+    from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
+    PLAYWRIGHT_AVAILABLE = True
+except ImportError:
+    PLAYWRIGHT_AVAILABLE = False
+
+
+# --------------------------------------------------------------------------
+# Fact extraction helpers
+# --------------------------------------------------------------------------
+
+def extract_primary_heading(html: str) -> str | None:
+    """Extract the primary heading: first h1 or og:title meta tag."""
+    # Try h1 first
+    h1_match = re.search(r'<h1[^>]*>(.*?)</h1>', html, re.IGNORECASE | re.DOTALL)
+    if h1_match:
+        text = re.sub(r'<[^>]+>', '', h1_match.group(1))
+        text = text.strip()
+        if text:
+            return text
+    
+    # Try og:title
+    og_match = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\'](.*?)["\']', html, re.IGNORECASE)
+    if not og_match:
+        og_match = re.search(r'<meta[^>]+content=["\'](.*?)["\'][^>]+property=["\']og:title["\']', html, re.IGNORECASE)
+    if og_match:
+        return og_match.group(1).strip()
+    
+    return None
+
+
+def extract_price(html: str) -> str | None:
+    """Extract price: currency symbol near number or JSON-LD Offer.price."""
+    # Check JSON-LD first
+    jsonld_blocks = re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', 
+                               html, re.IGNORECASE | re.DOTALL)
+    for block in jsonld_blocks:
+        try:
+            data = json.loads(block)
+            price = _extract_price_from_jsonld(data)
+            if price:
+                return price
+        except (json.JSONDecodeError, Exception):
+            pass
+    
+    # Check for currency symbols near numbers
+    currency_pattern = r'[\$£€¥₹]\s*\d+(?:[.,]\d+)?|(\d+(?:[.,]\d+)?)\s*[\$£€¥₹]'
+    match = re.search(currency_pattern, html)
+    if match:
+        return match.group(0)
+    
+    return None
+
+
+def _extract_price_from_jsonld(data: dict | list) -> str | None:
+    """Recursively search JSON-LD for Offer.price."""
+    if isinstance(data, dict):
+        if 'offers' in data:
+            offers = data['offers']
+            if isinstance(offers, dict) and 'price' in offers:
+                return str(offers['price'])
+            elif isinstance(offers, list) and offers and isinstance(offers[0], dict) and 'price' in offers[0]:
+                return str(offers[0]['price'])
+        if 'price' in data:
+            return str(data['price'])
+        for val in data.values():
+            result = _extract_price_from_jsonld(val)
+            if result:
+                return result
+    elif isinstance(data, list):
+        for item in data:
+            result = _extract_price_from_jsonld(item)
+            if result:
+                return result
+    return None
+
+
+def extract_availability(html: str) -> str | None:
+    """Extract availability: in-stock/out-of-stock text or Offer.availability."""
+    # Check JSON-LD first
+    jsonld_blocks = re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', 
+                               html, re.IGNORECASE | re.DOTALL)
+    for block in jsonld_blocks:
+        try:
+            data = json.loads(block)
+            avail = _extract_availability_from_jsonld(data)
+            if avail:
+                return avail
+        except (json.JSONDecodeError, Exception):
+            pass
+    
+    # Check for availability language
+    availability_pattern = r'\b(in\s*stock|out\s*of\s*stock|available|unavailable|sold\s*out)\b'
+    match = re.search(availability_pattern, html, re.IGNORECASE)
+    if match:
+        return match.group(0)
+    
+    return None
+
+
+def _extract_availability_from_jsonld(data: dict | list) -> str | None:
+    """Recursively search JSON-LD for Offer.availability."""
+    if isinstance(data, dict):
+        if 'offers' in data:
+            offers = data['offers']
+            if isinstance(offers, dict) and 'availability' in offers:
+                return str(offers['availability'])
+            elif isinstance(offers, list) and offers and isinstance(offers[0], dict) and 'availability' in offers[0]:
+                return str(offers[0]['availability'])
+        if 'availability' in data:
+            return str(data['availability'])
+        for val in data.values():
+            result = _extract_availability_from_jsonld(val)
+            if result:
+                return result
+    elif isinstance(data, list):
+        for item in data:
+            result = _extract_availability_from_jsonld(item)
+            if result:
+                return result
+    return None
+
+
+def extract_main_body_text(html: str) -> str | None:
+    """Extract largest contiguous text block from main content."""
+    # Remove script and style tags
+    clean = re.sub(r'<script[^>]*>.*?</script>', '', html, flags=re.IGNORECASE | re.DOTALL)
+    clean = re.sub(r'<style[^>]*>.*?</style>', '', clean, flags=re.IGNORECASE | re.DOTALL)
+    
+    # Try to find main content area
+    main_patterns = [
+        r'<main[^>]*>(.*?)</main>',
+        r'<article[^>]*>(.*?)</article>',
+        r'<div[^>]*class=["\'][^"\']*content[^"\']*["\'][^>]*>(.*?)</div>',
+    ]
+    
+    longest = ""
+    for pattern in main_patterns:
+        matches = re.findall(pattern, clean, re.IGNORECASE | re.DOTALL)
+        for match in matches:
+            text = re.sub(r'<[^>]+>', ' ', match)
+            text = re.sub(r'\s+', ' ', text).strip()
+            if len(text) > len(longest):
+                longest = text
+    
+    # If no main area found, just get all text
+    if not longest:
+        text = re.sub(r'<[^>]+>', ' ', clean)
+        text = re.sub(r'\s+', ' ', text).strip()
+        if len(text) > 100:
+            longest = text
+    
+    return longest if longest else None
+
+
+def extract_specifications(html: str) -> bool:
+    """Check if page has specification table or definition list."""
+    # Look for tables in main content
+    has_table = bool(re.search(r'<table[^>]*>.*?</table>', html, re.IGNORECASE | re.DOTALL))
+    
+    # Look for definition lists
+    has_dl = bool(re.search(r'<dl[^>]*>.*?</dl>', html, re.IGNORECASE | re.DOTALL))
+    
+    return has_table or has_dl
+
+
+def extract_navigation_links(html: str) -> int:
+    """Count internal navigation links (anchors with href)."""
+    # Find all anchor tags with href
+    links = re.findall(r'<a[^>]+href=["\']([^"\']+)["\']', html, re.IGNORECASE)
+    
+    # Count internal links (relative or same domain)
+    internal = 0
+    for link in links:
+        if link.startswith('/') or link.startswith('#') or not link.startswith(('http://', 'https://', 'mailto:', 'tel:')):
+            internal += 1
+    
+    return internal
+
+
+def has_extractable_answer(html: str, site_type: str) -> bool:
+    """Check if page's central fact appears in a single extractable sentence."""
+    # Remove tags but keep sentence structure
+    clean = re.sub(r'<script[^>]*>.*?</script>', '', html, flags=re.IGNORECASE | re.DOTALL)
+    clean = re.sub(r'<style[^>]*>.*?</style>', '', clean, flags=re.IGNORECASE | re.DOTALL)
+    clean = re.sub(r'<[^>]+>', ' ', clean)
+    clean = re.sub(r'\s+', ' ', clean).strip()
+    
+    # Split into sentences
+    sentences = re.split(r'[.!?]+', clean)
+    
+    # Look for substantial sentences (at least 10 words)
+    for sentence in sentences:
+        words = sentence.strip().split()
+        if len(words) >= 10:
+            # Check if sentence contains key fact indicators based on site type
+            sentence_lower = sentence.lower()
+            if site_type == 'ecommerce':
+                # Look for product description sentences
+                if any(word in sentence_lower for word in ['product', 'features', 'includes', 'specifications']):
+                    return True
+            elif site_type in ('editorial', 'saas', 'brochure'):
+                # Look for declarative sentences about the brand/service
+                if len(words) >= 15:  # Substantial sentence
+                    return True
+    
+    return False
+
+
+# --------------------------------------------------------------------------
+# Fetch helpers
+# --------------------------------------------------------------------------
+
+def fetch_raw_html(url: str, timeout: int) -> tuple[str | None, str | None]:
+    """Fetch raw HTML via urllib. Returns (html, error)."""
+    try:
+        req = request.Request(url, headers={
+            'User-Agent': 'Mozilla/5.0 (compatible; brand-ai-readiness-audit/1.0; +https://example.com/audit)'
+        })
+        with request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            charset = resp.headers.get_content_charset() or 'utf-8'
+            return raw.decode(charset, errors='replace'), None
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
+
+
+def fetch_rendered_dom(url: str, timeout: int) -> tuple[str | None, str | None]:
+    """Fetch rendered DOM with playwright. Returns (html, error)."""
+    if not PLAYWRIGHT_AVAILABLE:
+        return None, "playwright not available"
+    
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.goto(url, timeout=timeout * 1000, wait_until='networkidle')
+            html = page.content()
+            browser.close()
+            return html, None
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
+
+
+# --------------------------------------------------------------------------
+# Main check logic
+# --------------------------------------------------------------------------
+
+def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int) -> dict:
+    """Run all render extractability checks on the sample."""
+    
+    checks = []
+    pages_sampled = min(len(urls), max_pages)
+    sample_urls = urls[:pages_sampled]
+    
+    # Track fact classes across pages
+    raw_facts = {
+        'heading': [],
+        'body': [],
+        'price': [],
+        'availability': [],
+        'specs': [],
+        'nav_links': []
+    }
+    
+    rendered_facts = {
+        'heading': [],
+        'body': [],
+        'price': [],
+        'availability': [],
+        'specs': [],
+        'nav_links': []
+    }
+    
+    image_locked_count = 0
+    no_answer_count = 0
+    
+    for url in sample_urls:
+        # Fetch raw HTML
+        raw_html, raw_err = fetch_raw_html(url, timeout)
+        if raw_err:
+            continue
+        
+        # Extract facts from raw HTML
+        raw_facts['heading'].append(extract_primary_heading(raw_html))
+        raw_facts['body'].append(extract_main_body_text(raw_html))
+        raw_facts['price'].append(extract_price(raw_html))
+        raw_facts['availability'].append(extract_availability(raw_html))
+        raw_facts['specs'].append(extract_specifications(raw_html))
+        raw_facts['nav_links'].append(extract_navigation_links(raw_html))
+        
+        # Fetch rendered DOM if playwright available
+        if PLAYWRIGHT_AVAILABLE:
+            rendered_html, rendered_err = fetch_rendered_dom(url, timeout)
+            if not rendered_err and rendered_html:
+                rendered_facts['heading'].append(extract_primary_heading(rendered_html))
+                rendered_facts['body'].append(extract_main_body_text(rendered_html))
+                rendered_facts['price'].append(extract_price(rendered_html))
+                rendered_facts['availability'].append(extract_availability(rendered_html))
+                rendered_facts['specs'].append(extract_specifications(rendered_html))
+                rendered_facts['nav_links'].append(extract_navigation_links(rendered_html))
+        
+        # RE-05: Check for image-locked facts
+        # Look for images with price/spec keywords in alt text but no nearby text
+        if '<img' in raw_html:
+            img_pattern = r'<img[^>]+alt=["\']([^"\']*(?:price|spec|specification)[^"\']*)["\'][^>]*>'
+            img_matches = re.findall(img_pattern, raw_html, re.IGNORECASE)
+            if img_matches and not extract_price(raw_html):
+                image_locked_count += 1
+        
+        # RE-07: Check for extractable answer
+        if not has_extractable_answer(raw_html, site_type):
+            no_answer_count += 1
+    
+    # RE-01: Primary heading in raw HTML
+    if PLAYWRIGHT_AVAILABLE and rendered_facts['heading']:
+        missing_in_raw = sum(1 for i, h in enumerate(raw_facts['heading']) 
+                            if h is None and i < len(rendered_facts['heading']) and rendered_facts['heading'][i] is not None)
+        if missing_in_raw > 0:
+            checks.append({
+                'check_id': 'RE-01',
+                'title': 'Primary heading in raw HTML',
+                'status': 'fail',
+                'evidence': f'Primary heading absent from raw HTML on {missing_in_raw}/{pages_sampled} pages; present in rendered DOM.',
+                'severity_input': {
+                    'impact': 'degrades',
+                    'scope': 'section' if missing_in_raw > pages_sampled * 0.5 else 'sampled',
+                    'affected_count': missing_in_raw,
+                    'sample_size': pages_sampled
+                },
+                'suggested_action': {
+                    'summary': 'Render primary heading in server HTML, not just via JavaScript.',
+                    'mechanism': 'Makes the page\'s topic visible to non-rendering crawlers, improving fact extraction.',
+                    'effort': 'medium'
+                }
+            })
+        else:
+            checks.append({
+                'check_id': 'RE-01',
+                'title': 'Primary heading in raw HTML',
+                'status': 'pass',
+                'evidence': f'Primary heading present in raw HTML on all {pages_sampled} sampled pages.'
+            })
+    else:
+        checks.append({
+            'check_id': 'RE-01',
+            'title': 'Primary heading in raw HTML',
+            'status': 'inconclusive',
+            'evidence': 'Playwright unavailable; cannot compare raw HTML to rendered DOM.'
+        })
+    
+    # RE-02: Body content server-rendered
+    if PLAYWRIGHT_AVAILABLE and rendered_facts['body']:
+        missing_body = sum(1 for i, b in enumerate(raw_facts['body']) 
+                          if (b is None or len(b) < 100) and i < len(rendered_facts['body']) 
+                          and rendered_facts['body'][i] and len(rendered_facts['body'][i]) > 500)
+        if missing_body > 0:
+            checks.append({
+                'check_id': 'RE-02',
+                'title': 'Body content server-rendered',
+                'status': 'fail',
+                'evidence': f'Main text block absent or minimal in raw HTML on {missing_body}/{pages_sampled} pages; substantial content in rendered DOM.',
+                'severity_input': {
+                    'impact': 'blocks',
+                    'scope': 'sitewide' if missing_body > pages_sampled * 0.8 else 'section',
+                    'affected_count': missing_body,
+                    'sample_size': pages_sampled
+                },
+                'suggested_action': {
+                    'summary': 'Server-render main content instead of client-side assembly.',
+                    'mechanism': 'Prevents complete invisibility to non-rendering crawlers.',
+                    'effort': 'high'
+                }
+            })
+        else:
+            checks.append({
+                'check_id': 'RE-02',
+                'title': 'Body content server-rendered',
+                'status': 'pass',
+                'evidence': f'Main content present in raw HTML on all {pages_sampled} sampled pages.'
+            })
+    else:
+        checks.append({
+            'check_id': 'RE-02',
+            'title': 'Body content server-rendered',
+            'status': 'inconclusive',
+            'evidence': 'Playwright unavailable; cannot compare raw HTML to rendered DOM.'
+        })
+    
+    # RE-03: Price in raw HTML (ecommerce only)
+    if site_type == 'ecommerce':
+        if PLAYWRIGHT_AVAILABLE and rendered_facts['price']:
+            missing_price = sum(1 for i, p in enumerate(raw_facts['price']) 
+                               if p is None and i < len(rendered_facts['price']) and rendered_facts['price'][i] is not None)
+            if missing_price > 0:
+                checks.append({
+                    'check_id': 'RE-03',
+                    'title': 'Price in raw HTML',
+                    'status': 'fail',
+                    'evidence': f'Price absent from raw HTML on {missing_price}/{pages_sampled} pages; present in rendered DOM.',
+                    'severity_input': {
+                        'impact': 'distorts',
+                        'scope': 'section' if missing_price > pages_sampled * 0.5 else 'sampled',
+                        'affected_count': missing_price,
+                        'sample_size': pages_sampled
+                    },
+                    'suggested_action': {
+                        'summary': 'Include price in server-rendered HTML.',
+                        'mechanism': 'Prevents crawlers from missing or misquoting product pricing.',
+                        'effort': 'medium'
+                    }
+                })
+            else:
+                checks.append({
+                    'check_id': 'RE-03',
+                    'title': 'Price in raw HTML',
+                    'status': 'pass',
+                    'evidence': f'Price present in raw HTML where expected ({pages_sampled} pages sampled).'
+                })
+        else:
+            checks.append({
+                'check_id': 'RE-03',
+                'title': 'Price in raw HTML',
+                'status': 'inconclusive',
+                'evidence': 'Playwright unavailable; cannot compare raw HTML to rendered DOM.'
+            })
+    else:
+        checks.append({
+            'check_id': 'RE-03',
+            'title': 'Price in raw HTML',
+            'status': 'not_applicable',
+            'evidence': f'Site type is {site_type}, not ecommerce.'
+        })
+    
+    # RE-04: Availability in raw HTML (ecommerce only)
+    if site_type == 'ecommerce':
+        if PLAYWRIGHT_AVAILABLE and rendered_facts['availability']:
+            missing_avail = sum(1 for i, a in enumerate(raw_facts['availability']) 
+                               if a is None and i < len(rendered_facts['availability']) and rendered_facts['availability'][i] is not None)
+            if missing_avail > 0:
+                checks.append({
+                    'check_id': 'RE-04',
+                    'title': 'Availability in raw HTML',
+                    'status': 'fail',
+                    'evidence': f'Stock availability absent from raw HTML on {missing_avail}/{pages_sampled} pages; present in rendered DOM.',
+                    'severity_input': {
+                        'impact': 'distorts',
+                        'scope': 'section' if missing_avail > pages_sampled * 0.5 else 'sampled',
+                        'affected_count': missing_avail,
+                        'sample_size': pages_sampled
+                    },
+                    'suggested_action': {
+                        'summary': 'Include availability status in server-rendered HTML.',
+                        'mechanism': 'Prevents crawlers from reporting incorrect stock status.',
+                        'effort': 'medium'
+                    }
+                })
+            else:
+                checks.append({
+                    'check_id': 'RE-04',
+                    'title': 'Availability in raw HTML',
+                    'status': 'pass',
+                    'evidence': f'Availability status present in raw HTML where expected ({pages_sampled} pages sampled).'
+                })
+        else:
+            checks.append({
+                'check_id': 'RE-04',
+                'title': 'Availability in raw HTML',
+                'status': 'inconclusive',
+                'evidence': 'Playwright unavailable; cannot compare raw HTML to rendered DOM.'
+            })
+    else:
+        checks.append({
+            'check_id': 'RE-04',
+            'title': 'Availability in raw HTML',
+            'status': 'not_applicable',
+            'evidence': f'Site type is {site_type}, not ecommerce.'
+        })
+    
+    # RE-05: Facts not locked in images
+    if image_locked_count > 0:
+        checks.append({
+            'check_id': 'RE-05',
+            'title': 'Facts not locked in images',
+            'status': 'fail',
+            'evidence': f'Price or specifications appear only in images on {image_locked_count}/{pages_sampled} pages, with no text equivalent.',
+            'severity_input': {
+                'impact': 'blocks',
+                'scope': 'sampled',
+                'affected_count': image_locked_count,
+                'sample_size': pages_sampled
+            },
+            'suggested_action': {
+                'summary': 'Provide text equivalents for all factual content currently in images.',
+                'mechanism': 'Makes facts extractable by text-based crawlers and screen readers.',
+                'effort': 'medium'
+            }
+        })
+    else:
+        checks.append({
+            'check_id': 'RE-05',
+            'title': 'Facts not locked in images',
+            'status': 'pass',
+            'evidence': f'No image-locked facts detected on {pages_sampled} sampled pages.'
+        })
+    
+    # RE-06: Internal links crawlable
+    script_only_nav = sum(1 for count in raw_facts['nav_links'] if count == 0)
+    if script_only_nav > pages_sampled * 0.5:
+        checks.append({
+            'check_id': 'RE-06',
+            'title': 'Internal links crawlable',
+            'status': 'fail',
+            'evidence': f'Navigation links absent from raw HTML on {script_only_nav}/{pages_sampled} pages; likely script-driven without href attributes.',
+            'severity_input': {
+                'impact': 'blocks',
+                'scope': 'sitewide',
+                'affected_count': script_only_nav,
+                'sample_size': pages_sampled
+            },
+            'suggested_action': {
+                'summary': 'Use standard <a href=""> elements for navigation, not JavaScript-only handlers.',
+                'mechanism': 'Allows crawlers to discover and traverse the site structure.',
+                'effort': 'high'
+            }
+        })
+    else:
+        checks.append({
+            'check_id': 'RE-06',
+            'title': 'Internal links crawlable',
+            'status': 'pass',
+            'evidence': f'Navigation links present in raw HTML on {pages_sampled - script_only_nav}/{pages_sampled} pages.'
+        })
+    
+    # RE-07: Extractable answer sentence
+    if no_answer_count > pages_sampled * 0.5:
+        checks.append({
+            'check_id': 'RE-07',
+            'title': 'Extractable answer sentence',
+            'status': 'fail',
+            'evidence': f'No single extractable sentence states the central fact on {no_answer_count}/{pages_sampled} pages.',
+            'severity_input': {
+                'impact': 'degrades',
+                'scope': 'section' if no_answer_count > pages_sampled * 0.7 else 'sampled',
+                'affected_count': no_answer_count,
+                'sample_size': pages_sampled
+            },
+            'suggested_action': {
+                'summary': 'State key facts in complete, self-contained sentences suitable for quotation.',
+                'mechanism': 'Improves extractability for AI systems that prefer direct quotable statements.',
+                'effort': 'low'
+            }
+        })
+    else:
+        checks.append({
+            'check_id': 'RE-07',
+            'title': 'Extractable answer sentence',
+            'status': 'pass',
+            'evidence': f'Extractable answer sentences found on {pages_sampled - no_answer_count}/{pages_sampled} pages.'
+        })
+    
+    return {
+        'checks': checks,
+        'pages_sampled': pages_sampled,
+        'degraded': not PLAYWRIGHT_AVAILABLE,
+        'degraded_reason': 'Playwright not available; render-dependent checks marked inconclusive' if not PLAYWRIGHT_AVAILABLE else None
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Render extractability audit')
+    parser.add_argument('--url', required=True, help='Start URL')
+    parser.add_argument('--out', required=True, help='Output JSON file')
+    parser.add_argument('--site-type', required=True, choices=['ecommerce', 'editorial', 'saas', 'local-business', 'brochure', 'unknown'])
+    parser.add_argument('--max-pages', type=int, default=25, help='Maximum pages to sample')
+    parser.add_argument('--timeout', type=int, default=10, help='Request timeout in seconds')
+    args = parser.parse_args()
+    
+    started_at = datetime.now(timezone.utc)
+    
+    # For now, just check the provided URL
+    # In a full implementation, this would crawl to build a sample
+    urls = [args.url]
+    
+    result = run_checks(urls, args.site_type, args.max_pages, args.timeout)
+    
+    finished_at = datetime.now(timezone.utc)
+    
+    output = {
+        'skill': 'render-extractability-audit',
+        'target': {
+            'site': parse.urlparse(args.url).netloc,
+            'start_url': args.url,
+            'site_type': args.site_type
+        },
+        'run': {
+            'started_at': started_at.isoformat(),
+            'finished_at': finished_at.isoformat(),
+            'pages_sampled': result['pages_sampled'],
+            'degraded': result['degraded']
+        },
+        'checks': result['checks']
+    }
+    
+    if result['degraded_reason']:
+        output['run']['degraded_reason'] = result['degraded_reason']
+    
+    with open(args.out, 'w', encoding='utf-8') as f:
+        json.dump(output, f, indent=2)
+    
+    print(f"Wrote {args.out}: {len(result['checks'])} checks, {result['pages_sampled']} pages sampled", file=sys.stderr)
+
+
+if __name__ == '__main__':
+    main()

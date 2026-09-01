@@ -531,19 +531,21 @@ def main():
     p.add_argument("--site-type", default="unknown")
     p.add_argument("--max-pages", type=int, default=25)
     p.add_argument("--timeout", type=int, default=10)
-    p.add_argument("--out")
+    p.add_argument("--out", default="crawl-access.json", help="Output file path")
     args = p.parse_args()
 
     url = args.url if "://" in args.url else "https://" + args.url
     result = run_checks(url, args.site_type, args.max_pages, args.timeout)
     text = json.dumps(result, indent=2)
 
-    if args.out:
-        with open(args.out, "w", encoding="utf-8") as f:
-            f.write(text)
-        print(f"Wrote {args.out} ({len(result['checks'])} checks)", file=sys.stderr)
-    else:
-        print(text)
+    import os
+    out_dir = os.path.dirname(args.out)
+    if out_dir and not os.path.exists(out_dir):
+        os.makedirs(out_dir)
+
+    with open(args.out, "w", encoding="utf-8") as f:
+        json.dump(result, f, indent=2, ensure_ascii=False)
+    print(f"Wrote {args.out} ({len(result['checks'])} checks)", file=sys.stderr)
 
 
 if __name__ == "__main__":

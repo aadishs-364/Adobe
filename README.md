@@ -4,16 +4,185 @@ An Agent Skill Marketplace that audits any website for the problems keeping a br
 
 **Recommend-only.** Nothing here modifies a live site. Every skill is read-only, issues GET requests only, respects `robots.txt`, and never touches authenticated areas or submits forms.
 
-## Quick start
+## Installation
+
+### Basic Installation (Stdlib Only)
+
+The core functionality works with Python 3.9+ standard library only:
 
 ```bash
+# Clone or extract the marketplace
+cd brand-ai-readiness-audit
+
+# No dependencies required for basic operation
+python validate_marketplace.py
+```
+
+### Optional Dependencies (Enhanced Capabilities)
+
+For full render-extractability checking with JavaScript execution:
+
+```bash
+# Install optional dependencies
+pip install -r requirements.txt
+
+# Install Playwright browsers (chromium only, ~300MB)
+python -m playwright install chromium
+```
+
+**Without Playwright:** The `render-extractability-audit` script will run in degraded mode, marking render-dependent checks (RE-01 through RE-04) as `inconclusive` instead of failing. All other scripts work identically.
+
+## Quick Start
+
+### 1. Create Output Directory
+
+```bash
+mkdir -p run
+```
+
+### 2. Run All Sub-Skill Checks
+
+Run each sub-skill script against your target site. All scripts accept the same core arguments:
+
+```bash
+# Crawl Access Audit
 python skills/crawl-access-audit/scripts/check_access.py \
-  --url https://example.com --max-pages 25 --out run/crawl-access.json
+  --url https://example.com \
+  --max-pages 25 \
+  --timeout 10 \
+  --out run/crawl-access.json
 
-# ...run the other sub-skills into the same directory...
+# Render Extractability Audit
+python skills/render-extractability-audit/scripts/check_render.py \
+  --url https://example.com \
+  --site-type ecommerce \
+  --max-pages 25 \
+  --timeout 10 \
+  --out run/render-extractability.json
 
+# Structured Data & Entity Audit
+python skills/structured-data-entity-audit/scripts/check_structured_data.py \
+  --url https://example.com \
+  --site-type ecommerce \
+  --max-pages 25 \
+  --timeout 10 \
+  --out run/structured-data.json
+
+# Freshness & Corroboration Audit
+python skills/freshness-corroboration-audit/scripts/check_freshness.py \
+  --url https://example.com \
+  --site-type ecommerce \
+  --max-pages 25 \
+  --timeout 10 \
+  --out run/freshness-corroboration.json
+
+# Engagement Audit
+python skills/engagement-audit/scripts/check_engagement.py \
+  --url https://example.com \
+  --site-type ecommerce \
+  --max-pages 25 \
+  --timeout 10 \
+  --out run/engagement.json
+```
+
+### 3. Compose Final Report
+
+Combine all sub-skill outputs into a single prioritized audit report:
+
+```bash
 python skills/audit-orchestrator/scripts/compose_report.py \
-  --checks-dir ./run --site example.com --out audit-report.json
+  --checks-dir ./run \
+  --site example.com \
+  --out audit-report.json
+```
+
+This generates:
+- **`audit-report.json`** — Complete structured report with findings, recommendations, and monitoring plan
+- **`audit-report.md`** — Human-readable Markdown summary
+
+## Script Arguments
+
+### Common Arguments (All Sub-Skills)
+
+| Argument | Required | Description | Example |
+|---|---|---|---|
+| `--url` | Yes | Start URL to audit | `https://example.com` |
+| `--out` | Yes | Output JSON file path | `run/check.json` |
+| `--site-type` | Yes* | Site classification | `ecommerce`, `editorial`, `saas`, `local-business`, `brochure`, `unknown` |
+| `--max-pages` | No | Maximum pages to sample (default: 25) | `50` |
+| `--timeout` | No | Request timeout in seconds (default: 10) | `15` |
+
+*Not required for `crawl-access-audit` (it determines site type for others)
+
+### Site Type Guide
+
+| Type | Use For | Examples |
+|---|---|---|
+| `ecommerce` | Online stores, product catalogs | Shopify sites, product marketplaces |
+| `editorial` | News, blogs, magazines | News sites, content publishers |
+| `saas` | Software services, web apps | B2B platforms, cloud services |
+| `local-business` | Physical locations | Restaurants, retail stores, services |
+| `brochure` | Company info sites | Corporate websites, portfolios |
+| `unknown` | Unclear or mixed-purpose | Use this when uncertain |
+
+### Orchestrator Arguments
+
+| Argument | Required | Description |
+|---|---|---|
+| `--checks-dir` | Yes | Directory containing sub-skill JSON outputs |
+| `--site` | Yes | Site name (for report headline) |
+| `--out` | No | Output JSON file path (default: `audit-report.json`) |
+
+## Example: Complete Audit Workflow
+
+```bash
+#!/bin/bash
+# Complete audit of an ecommerce site
+
+SITE_URL="https://example.com"
+SITE_TYPE="ecommerce"
+MAX_PAGES=25
+TIMEOUT=10
+
+# Create output directory
+mkdir -p run
+
+# Run all checks
+echo "Running crawl access audit..."
+python skills/crawl-access-audit/scripts/check_access.py \
+  --url "$SITE_URL" --max-pages $MAX_PAGES --timeout $TIMEOUT \
+  --out run/crawl-access.json
+
+echo "Running render extractability audit..."
+python skills/render-extractability-audit/scripts/check_render.py \
+  --url "$SITE_URL" --site-type "$SITE_TYPE" --max-pages $MAX_PAGES --timeout $TIMEOUT \
+  --out run/render-extractability.json
+
+echo "Running structured data audit..."
+python skills/structured-data-entity-audit/scripts/check_structured_data.py \
+  --url "$SITE_URL" --site-type "$SITE_TYPE" --max-pages $MAX_PAGES --timeout $TIMEOUT \
+  --out run/structured-data.json
+
+echo "Running freshness audit..."
+python skills/freshness-corroboration-audit/scripts/check_freshness.py \
+  --url "$SITE_URL" --site-type "$SITE_TYPE" --max-pages $MAX_PAGES --timeout $TIMEOUT \
+  --out run/freshness-corroboration.json
+
+echo "Running engagement audit..."
+python skills/engagement-audit/scripts/check_engagement.py \
+  --url "$SITE_URL" --site-type "$SITE_TYPE" --max-pages $MAX_PAGES --timeout $TIMEOUT \
+  --out run/engagement.json
+
+# Compose final report
+echo "Composing final report..."
+python skills/audit-orchestrator/scripts/compose_report.py \
+  --checks-dir ./run \
+  --site "example.com" \
+  --out audit-report.json
+
+echo "Done! Reports generated:"
+echo "  - audit-report.json (structured data)"
+echo "  - audit-report.md (human-readable)"
 ```
 
 ## Why six skills
@@ -67,25 +236,111 @@ Sub-skills know nothing about each other. Adding a seventh means writing one fol
 
 **Every fix carries its mechanism.** Each suggested action names the funnel stage it repairs, because a fix that cannot explain why it works cannot be prioritized against another.
 
-## Layout
+## Project Layout
 
 ```
 brand-ai-readiness-audit/
-  marketplace.json              manifest: six skills, exactly one entrypoint
-  README.md
-  requirements.txt              stdlib-only core; optional extras noted
-  validate_marketplace.py       checks spec compliance of every skill
+  marketplace.json              Manifest: six skills, exactly one entrypoint
+  README.md                     This file
+  requirements.txt              Optional dependencies (Playwright)
+  validate_marketplace.py       Spec compliance checker
+  COMPLETION_SUMMARY.md         Implementation details and validation
+  
   schemas/
-    check-output.schema.json    the contract sub-skills emit
-    audit-report.schema.json    the final report shape
+    check-output.schema.json    Contract all sub-skills emit
+    audit-report.schema.json    Final report structure
+  
   skills/
-    audit-orchestrator/         SKILL.md + compose_report.py + severity rules
-    crawl-access-audit/         SKILL.md + check_access.py + crawler reference
+    audit-orchestrator/
+      SKILL.md
+      scripts/compose_report.py
+      references/
+        severity-rules.md
+        proactive-recommendations.md
+    
+    crawl-access-audit/
+      SKILL.md
+      scripts/check_access.py
+      references/ai-crawler-agents.md
+    
     render-extractability-audit/
+      SKILL.md
+      scripts/check_render.py
+      references/fact-class-definitions.md
+    
     structured-data-entity-audit/
+      SKILL.md
+      scripts/check_structured_data.py
+      references/schema-type-mapping.md
+    
     freshness-corroboration-audit/
+      SKILL.md
+      scripts/check_freshness.py
+      references/staleness-taxonomy.md
+    
     engagement-audit/
+      SKILL.md
+      scripts/check_engagement.py
+      references/deep-link-citability-checklist.md
 ```
+
+## Output Format
+
+### Sub-Skill Outputs
+
+Each sub-skill emits JSON matching `schemas/check-output.schema.json`:
+
+```json
+{
+  "skill": "render-extractability-audit",
+  "target": {
+    "site": "example.com",
+    "start_url": "https://example.com",
+    "site_type": "ecommerce"
+  },
+  "run": {
+    "started_at": "2026-08-30T12:00:00Z",
+    "finished_at": "2026-08-30T12:00:15Z",
+    "pages_sampled": 25,
+    "degraded": false
+  },
+  "checks": [
+    {
+      "check_id": "RE-01",
+      "title": "Primary heading in raw HTML",
+      "status": "pass",
+      "evidence": "Primary heading present in raw HTML on all 25 sampled pages."
+    }
+  ]
+}
+```
+
+### Final Audit Report
+
+The orchestrator combines all checks into `audit-report.json` (matches `schemas/audit-report.schema.json`):
+
+```json
+{
+  "site": "example.com",
+  "audited_at": "2026-08-30T12:01:00Z",
+  "summary": {
+    "total_findings": 5,
+    "critical": 1,
+    "high": 2,
+    "medium": 2,
+    "low": 0,
+    "site_type": "ecommerce",
+    "pages_sampled": 25,
+    "headline": "..."
+  },
+  "findings": [...],
+  "inconclusive": [...],
+  "proactive_recommendations": [...],
+  "monitoring_plan": [...]
+}
+```
+
+Plus `audit-report.md` with human-readable summary, findings list, recommendations, and monitoring plan.
 
 ## Validation
 
@@ -94,6 +349,48 @@ python validate_marketplace.py
 ```
 
 Checks that every skill has a `SKILL.md` with valid frontmatter, that `name` matches its folder, that only spec-allowed frontmatter keys are used, that descriptions stay within 1024 characters, and that the manifest declares exactly one entrypoint.
+
+## Troubleshooting
+
+### "Playwright not available" Warning
+
+**Symptom:** `render-extractability-audit` reports `run.degraded: true` and marks RE-01 through RE-04 as `inconclusive`.
+
+**Fix:** Install Playwright:
+```bash
+pip install playwright
+python -m playwright install chromium
+```
+
+**Alternative:** Accept degraded mode. The audit will still run and report on checks that don't require JavaScript execution (RE-05, RE-06, RE-07).
+
+### Timeout Errors
+
+**Symptom:** Scripts fail with timeout errors or incomplete samples.
+
+**Fix:** Increase `--timeout` value:
+```bash
+python skills/.../check_*.py --url ... --timeout 30 ...
+```
+
+### Permission Errors
+
+**Symptom:** Cannot write output files.
+
+**Fix:** Ensure output directory exists and is writable:
+```bash
+mkdir -p run
+chmod u+w run
+```
+
+### Site Type Uncertainty
+
+**Symptom:** Unsure which `--site-type` to use.
+
+**Fix:** Use `unknown` — it applies only basic checks and won't produce false positives:
+```bash
+--site-type unknown
+```
 
 ## Guardrails
 

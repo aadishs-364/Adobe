@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Sub-skill check output",
+  "description": "Every non-entrypoint skill in this marketplace emits exactly this shape. The orchestrator consumes only this contract, so skills can be added or replaced without touching the orchestrator.",
+  "type": "object",
+  "required": ["skill", "target", "run", "checks"],
+  "properties": {
+    "skill": {
+      "type": "string",
+      "description": "The emitting skill's name field, e.g. crawl-access-audit"
+    },
+    "target": {
+      "type": "object",
+      "required": ["site", "start_url"],
+      "properties": {
+        "site": { "type": "string" },
+        "start_url": { "type": "string" },
+        "site_type": {
+          "type": "string",
+          "enum": ["ecommerce", "editorial", "saas", "local-business", "brochure", "unknown"],
+          "description": "Set by the orchestrator and passed down. Sub-skills use it to suppress checks that do not apply, which is the main defence against false positives."
+        }
+      }
+    },
+    "run": {
+      "type": "object",
+      "required": ["started_at", "finished_at", "pages_sampled"],
+      "properties": {
+        "started_at": { "type": "string", "format": "date-time" },
+        "finished_at": { "type": "string", "format": "date-time" },
+        "pages_sampled": { "type": "integer" },
+        "degraded": {
+          "type": "boolean",
+          "description": "True when an optional dependency was unavailable and some checks were skipped. The run still succeeds."
+        },
+        "degraded_reason": { "type": "string" }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["check_id", "title", "status", "evidence"],
+        "properties": {
+          "check_id": {
+            "type": "string",
+            "description": "Stable per-skill identifier, e.g. CA-02. Stable ids let the orchestrator dedupe and let users diff runs over time."
+          },
+          "title": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["pass", "fail", "inconclusive", "not_applicable"],
+            "description": "Only fail becomes a finding. inconclusive goes to a separate report section and never counts as a problem, which is what keeps the false-positive rate down."
+          },
+          "evidence": {
+            "type": "string",
+            "description": "A literal observation a script produced: a status code, a file line, a count over a stated sample. Never an impression."
+          },
+          "observed": {
+            "type": "object",
+            "description": "Raw measurements backing the evidence string, for auditability."
+          },
+          "severity_input": {
+            "type": "object",
+            "description": "Inputs to the shared severity rubric. The sub-skill never assigns severity itself; the orchestrator derives it so severity is consistent marketplace-wide.",
+            "properties": {
+              "impact": {
+                "type": "string",
+                "enum": ["blocks", "distorts", "degrades", "friction"]
+              },
+              "scope": {
+                "type": "string",
+                "enum": ["sitewide", "section", "sampled", "single-page"]
+              },
+              "affected_count": { "type": "integer" },
+              "sample_size": { "type": "integer" }
+            }
+          },
+          "suggested_action": {
+            "type": "object",
+            "required": ["summary"],
+            "properties": {
+              "summary": { "type": "string" },
+              "detail": { "type": "string" },
+              "mechanism": {
+                "type": "string",
+                "description": "Why this fix resolves this root cause, stated in terms of the discovery funnel. The rubric rewards mechanism-soundness, so every action carries its causal justification."
+              },
+              "effort": { "type": "string", "enum": ["low", "medium", "high"] }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -171,9 +171,15 @@ def compose(outputs: list[dict], site: str) -> dict:
     if degraded:
         names = ", ".join(o["skill"] for o in degraded)
         coverage += (f" Reduced coverage in: {names} "
-                     f"({degraded[0]['run'].get('degraded_reason', 'optional dependency unavailable')}).")
+                     f"({degraded[0]['run'].get('degraded_reason', 'optional dependency unavailable')}).") 
     if inconclusive:
         coverage += f" {len(inconclusive)} check(s) could not be verified and are listed separately."
+
+    # Generate proactive recommendations
+    proactive_recs = generate_proactive_recommendations(findings)
+    
+    # Generate monitoring plan
+    monitoring = generate_monitoring_plan()
 
     return {
         "site": site,
@@ -191,6 +197,8 @@ def compose(outputs: list[dict], site: str) -> dict:
         },
         "findings": findings,
         "inconclusive": inconclusive,
+        "proactive_recommendations": proactive_recs,
+        "monitoring_plan": monitoring,
     }
 
 
@@ -224,6 +232,101 @@ def dedupe(findings: list[dict]) -> list[dict]:
     return kept
 
 
+def generate_proactive_recommendations(findings: list[dict]) -> list[dict]:
+    """Generate proactive recommendations, filtering out those covered by findings."""
+    
+    # Track which mechanisms are already covered by findings
+    covered_stages = set(f["funnel_stage"] for f in findings)
+    
+    all_recs = [
+        {
+            "id": "R-001",
+            "title": "Canonical brand-facts page",
+            "rationale": "Assistants select passages they can reach, read and quote a clear fact from. A page engineered to be quotable wins selection against prose that merely implies the fact.",
+            "mechanism": "strengthens fact selection at the 'trusted' and 'understood' stages",
+            "priority": "high",
+            "effort": "medium",
+            "exclude_if_stage": "trusted"  # Don't recommend if already have findings in trusted stage
+        },
+        {
+            "id": "R-002",
+            "title": "Publish an llms.txt",
+            "rationale": "A plain-text index at the root pointing to canonical fact pages and key documentation. Low-cost, high-signal entry point for retrieval systems.",
+            "mechanism": "strengthens crawl access and fact selection",
+            "priority": "medium",
+            "effort": "low",
+            "exclude_if_stage": "accessible"
+        },
+        {
+            "id": "R-003",
+            "title": "Bot-policy review as a standing task",
+            "rationale": "CDN and WAF rules are usually the accidental cause of invisibility, changed by someone with no view of the discoverability consequence.",
+            "mechanism": "prevents regression at the accessible funnel stage",
+            "priority": "high",
+            "effort": "low",
+            "exclude_if_stage": "accessible"
+        },
+        {
+            "id": "R-004",
+            "title": "Assistant-visibility panel",
+            "rationale": "Single-run checks measure noise. Only trends over a fixed panel of prompts, run on a schedule across several assistants, measure whether fixes are working.",
+            "mechanism": "monitoring — not a funnel stage fix but necessary to verify any fix",
+            "priority": "medium",
+            "effort": "medium",
+            "exclude_if_stage": None  # Always include
+        },
+        {
+            "id": "R-005",
+            "title": "Corroboration spread",
+            "rationale": "A claim in one place is fragile; the same claim repeated consistently across independent sources is far more likely to be believed and repeated back.",
+            "mechanism": "strengthens the trusted stage by reducing corroboration asymmetry",
+            "priority": "high",
+            "effort": "high",
+            "exclude_if_stage": "trusted"
+        },
+    ]
+    
+    # Filter recommendations based on findings
+    filtered_recs = []
+    for rec in all_recs:
+        exclude_stage = rec.pop("exclude_if_stage", None)
+        # Include if no exclusion rule, or if the stage is not covered by findings
+        if exclude_stage is None or exclude_stage not in covered_stages:
+            filtered_recs.append(rec)
+    
+    return filtered_recs
+
+
+def generate_monitoring_plan() -> list[dict]:
+    """Generate the standard monitoring plan."""
+    return [
+        {
+            "metric": "AI crawler hit rate and status codes",
+            "method": "Server log analysis filtered to known AI crawler user-agents (OAI-SearchBot, PerplexityBot, Claude-SearchBot, etc.)",
+            "cadence": "Weekly",
+            "addresses": ["CA-02", "CA-04"]
+        },
+        {
+            "metric": "Structured data coverage ratio",
+            "method": "Run check_structured_data.py on a fixed 25-page sample",
+            "cadence": "Monthly or on every deploy",
+            "addresses": ["SD-01", "SD-02", "SD-03"]
+        },
+        {
+            "metric": "Assistant mention and citation rate",
+            "method": "Fixed prompt panel across ChatGPT, Perplexity, Claude, Copilot — 5 prompts × 3 runs each, sampled stochastically",
+            "cadence": "Monthly",
+            "addresses": ["F-all"]
+        },
+        {
+            "metric": "AI referral bounce rate",
+            "method": "Analytics segment: sessions where utm_source or referrer matches known AI assistant domains, bounce rate and time-on-page",
+            "cadence": "Weekly",
+            "addresses": ["EN-01", "EN-02", "EN-06"]
+        },
+    ]
+
+
 def headline(findings: list[dict], site: str) -> str:
     if not findings:
         return f"No blocking defects detected on {site} within the sampled pages."
@@ -234,6 +337,77 @@ def headline(findings: list[dict], site: str) -> str:
     return (f"{site}: {len(findings)} finding(s), {lead}. Start with {top['id']} "
             f"({top['title']}) — it breaks the '{top['funnel_stage']}' stage, so fixes further "
             "down the funnel cannot pay off until it is resolved.")
+
+
+def write_markdown_report(report: dict, md_path: str):
+    """Write a Markdown summary of the audit report."""
+    s = report["summary"]
+    
+    lines = []
+    
+    # Headline
+    lines.append(f"# {s['headline']}")
+    lines.append("")
+    
+    # Summary table
+    lines.append("## Summary")
+    lines.append("")
+    lines.append("| Metric | Value |")
+    lines.append("|---|---|")
+    lines.append(f"| Total Findings | {s['total_findings']} |")
+    lines.append(f"| Critical | {s['critical']} |")
+    lines.append(f"| High | {s['high']} |")
+    lines.append(f"| Medium | {s['medium']} |")
+    lines.append(f"| Low | {s['low']} |")
+    lines.append(f"| Site Type | {s['site_type']} |")
+    lines.append(f"| Pages Sampled | {s['pages_sampled']} |")
+    lines.append(f"| Audited At | {report['audited_at']} |")
+    lines.append("")
+    lines.append(f"**Coverage:** {s['coverage_note']}")
+    lines.append("")
+    
+    # Findings
+    if report["findings"]:
+        lines.append("## Findings")
+        lines.append("")
+        for i, f in enumerate(report["findings"], start=1):
+            lines.append(f"{i}. **{f['id']} - {f['title']}** (Severity: {f['severity']})")
+            lines.append(f"   - **Evidence:** {f['evidence']}")
+            lines.append(f"   - **Fix:** {f['suggested_action']['summary']}")
+            lines.append("")
+    
+    # Proactive recommendations
+    if report.get("proactive_recommendations"):
+        lines.append("## Proactive Recommendations")
+        lines.append("")
+        for rec in report["proactive_recommendations"]:
+            lines.append(f"- **{rec['title']}** (Priority: {rec['priority']}, Effort: {rec['effort']})")
+            lines.append(f"  - {rec['rationale']}")
+            lines.append("")
+    
+    # Monitoring plan
+    if report.get("monitoring_plan"):
+        lines.append("## Monitoring Plan")
+        lines.append("")
+        lines.append("| Metric | Method | Cadence | Addresses |")
+        lines.append("|---|---|---|---|")
+        for m in report["monitoring_plan"]:
+            addresses = ", ".join(m["addresses"])
+            lines.append(f"| {m['metric']} | {m['method']} | {m['cadence']} | {addresses} |")
+        lines.append("")
+    
+    # Inconclusive checks
+    if report.get("inconclusive"):
+        lines.append("## Inconclusive Checks")
+        lines.append("")
+        lines.append(f"{len(report['inconclusive'])} check(s) could not be verified:")
+        lines.append("")
+        for inc in report["inconclusive"]:
+            lines.append(f"- **{inc['check_id']} - {inc['title']}**: {inc['reason']}")
+        lines.append("")
+    
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
 
 
 def main():
@@ -249,11 +423,17 @@ def main():
         sys.exit(1)
 
     report = compose(outputs, args.site)
+    
+    # Write JSON report
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
 
+    # Write Markdown report
+    md_path = args.out.replace(".json", ".md")
+    write_markdown_report(report, md_path)
+
     s = report["summary"]
-    print(f"Wrote {args.out}: {s['total_findings']} findings "
+    print(f"Wrote {args.out} and {md_path}: {s['total_findings']} findings "
           f"({s['critical']} critical, {s['high']} high, {s['medium']} medium, {s['low']} low), "
           f"{len(report['inconclusive'])} inconclusive.", file=sys.stderr)
 
