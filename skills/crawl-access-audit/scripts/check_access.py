@@ -207,6 +207,78 @@ def check(check_id, title, status, evidence, impact=None, scope=None,
 # --------------------------------------------------------------------------
 
 
+def classify_site_type(html: str, urls: list[str]) -> str:
+    """Infer site type from homepage HTML and sampled URLs.
+    
+    Returns one of: 'ecommerce', 'editorial', 'saas', 'local-business', 'brochure', 'unknown'.
+    Signal-based classification, order matters — first match wins.
+    """
+    # 1. ecommerce — cart/checkout/product URLs, price patterns, or buy forms
+    ecommerce_url_patterns = ["/cart", "/checkout", "/product/", "/shop/"]
+    if any(pattern in url.lower() for url in urls for pattern in ecommerce_url_patterns):
+        return "ecommerce"
+    
+    # Price patterns: $, €, £ followed by digits
+    price_pattern = re.compile(r'[$€£]\s*\d')
+    if price_pattern.search(html):
+        return "ecommerce"
+    
+    # Form with add-to-cart or buy-now
+    if re.search(r'<form[^>]*>', html, re.I):
+        form_section = html[max(0, html.lower().find('<form')):]
+        if 'add-to-cart' in form_section.lower() or 'buy-now' in form_section.lower():
+            return "ecommerce"
+    
+    # 2. editorial — article/post/news/blog URLs, time tags, or author bylines
+    editorial_url_patterns = ["/article/", "/post/", "/news/", "/blog/"]
+    if any(pattern in url.lower() for url in urls for pattern in editorial_url_patterns):
+        return "editorial"
+    
+    # <time> tags with datetime attribute
+    if re.search(r'<time[^>]+datetime=', html, re.I):
+        return "editorial"
+    
+    # Author byline pattern: "by [A-Z]"
+    if re.search(r'\bby [A-Z]', html):
+        return "editorial"
+    
+    # 3. saas — pricing/docs/signup/dashboard URLs or keywords
+    saas_url_patterns = ["/pricing", "/docs", "/signup", "/dashboard"]
+    if any(pattern in url.lower() for url in urls for pattern in saas_url_patterns):
+        return "saas"
+    
+    saas_keywords = ["free trial", "sign up", "dashboard"]
+    html_lower = html.lower()
+    if any(keyword in html_lower for keyword in saas_keywords):
+        return "saas"
+    
+    # 4. local-business — opening hours, phone numbers, or map embeds
+    local_keywords = ["opening hours", "open monday"]
+    if any(keyword in html_lower for keyword in local_keywords):
+        return "local-business"
+    
+    # Phone number pattern
+    phone_pattern = re.compile(r'\+?[\d\s\-\(\)]{7,15}')
+    if phone_pattern.search(html):
+        # Check if it looks like a real phone (has at least some digits)
+        if re.search(r'\d.*\d.*\d', html):
+            # Additional check for map embeds to strengthen signal
+            if 'maps.google' in html_lower or 'openstreetmap' in html_lower:
+                return "local-business"
+    
+    # Map embeds alone
+    if 'maps.google' in html_lower or 'openstreetmap' in html_lower:
+        return "local-business"
+    
+    # 5. brochure — about/contact/team/careers URLs AND none of the above matched
+    brochure_url_patterns = ["/about", "/contact", "/team", "/careers"]
+    if any(pattern in url.lower() for url in urls for pattern in brochure_url_patterns):
+        return "brochure"
+    
+    # 6. unknown — fallback
+    return "unknown"
+
+
 def run_checks(start_url, site_type="unknown", max_pages=25, timeout=10):
     started = datetime.now(timezone.utc)
     checks = []
@@ -393,6 +465,11 @@ def run_checks(start_url, site_type="unknown", max_pages=25, timeout=10):
     # --- Build the page sample --------------------------------------------
     urls = collect_urls(origin, sitemap_urls, home_html, max_pages, timeout)
     sample_n = len(urls)
+
+    # --- Classify site type if still unknown -------------------------------
+    # Override only when passed-in site_type is "unknown"
+    if site_type == "unknown":
+        site_type = classify_site_type(home_html, urls)
 
     # --- CA-07 / CA-08: per-page access and indexability -------------------
     non_200, noindex_pages = [], []

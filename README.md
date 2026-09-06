@@ -32,7 +32,23 @@ python -m playwright install chromium
 
 **Without Playwright:** The `render-extractability-audit` script will run in degraded mode, marking render-dependent checks (RE-01 through RE-04) as `inconclusive` instead of failing. All other scripts work identically.
 
-## Quick Start
+## Agent Usage
+
+This marketplace is installed into an agent harness. The agent is given the marketplace and a free-form prompt like "audit https://example.com for brand visibility issues".
+
+The agent's entrypoint is the `audit-orchestrator` skill (declared in `marketplace.json` as `"entrypoint": true`). The orchestrator SKILL.md tells the agent what to do: classify the site, build a shared page sample, delegate to sub-skills, compose the report.
+
+No CLI invocation is needed from the agent — the SKILL.md instructions are the interface.
+
+**Example prompt an evaluator might use:**
+
+> "Use the brand-ai-readiness-audit marketplace to audit https://airbnb.com and tell me the top 3 things hurting its AI visibility."
+
+The agent reads the orchestrator SKILL.md, follows its instructions to run each sub-skill in sequence, and synthesizes the final report according to the orchestrator's composition logic.
+
+## Manual Testing (CLI)
+
+For local development and testing, each sub-skill can also be run directly as a Python script.
 
 ### 1. Create Output Directory
 

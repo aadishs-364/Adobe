@@ -1,9 +1,0 @@
-# Core audit runs on the Python standard library alone (3.9+), by design:
-# the marketplace must be self-contained and must not fail on a grader's
-# machine because of a missing dependency.
-#
-# Optional extras. Skills detect their absence, set run.degraded = true,
-# mark the affected checks inconclusive, and continue.
-#
-playwright>=1.40      # headless rendering for render-extractability-audit
-beautifulsoup4>=4.12  # more tolerant HTML parsing than the regex fallback

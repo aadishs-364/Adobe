@@ -10,8 +10,9 @@ Design notes:
     between raw and rendered on every site; only content facts matter.
   * A render gap is when a fact class is present in rendered DOM but absent
     from raw HTML. Absent from both is not a gap.
-  * Playwright is optional. If unavailable, set run.degraded=true and mark
-    render-dependent checks (RE-01 through RE-04) as inconclusive.
+  * Stdlib only. Render gaps are inferred from JS-framework signals in raw HTML
+    (empty body + framework markers), not by comparing rendered DOM. RE-01
+    through RE-04 report findings from raw HTML analysis alone.
   * One template = one finding. 20 product pages sharing a gap is one section-
     scope finding, not 20 single-page findings.
 """
@@ -24,13 +25,6 @@ import re
 import sys
 from datetime import datetime, timezone
 from urllib import parse, request
-
-# Try to import playwright for rendered DOM checks
-try:
-    from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
-    PLAYWRIGHT_AVAILABLE = True
-except ImportError:
-    PLAYWRIGHT_AVAILABLE = False
 
 
 # --------------------------------------------------------------------------
@@ -253,21 +247,64 @@ def fetch_raw_html(url: str, timeout: int) -> tuple[str | None, str | None]:
         return None, f"{type(e).__name__}: {e}"
 
 
-def fetch_rendered_dom(url: str, timeout: int) -> tuple[str | None, str | None]:
-    """Fetch rendered DOM with playwright. Returns (html, error)."""
-    if not PLAYWRIGHT_AVAILABLE:
-        return None, "playwright not available"
+def detect_js_render_signals(html: str) -> dict:
+    """Inspect raw HTML for signals that a fact is likely JS-rendered.
     
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page()
-            page.goto(url, timeout=timeout * 1000, wait_until='networkidle')
-            html = page.content()
-            browser.close()
-            return html, None
-    except Exception as e:
-        return None, f"{type(e).__name__}: {e}"
+    Returns a dict with boolean signal keys indicating client-side rendering patterns.
+    """
+    # Check for noscript tag
+    has_noscript = bool(re.search(r'<noscript', html, re.IGNORECASE))
+    
+    # Extract body content and check if mostly empty
+    body_match = re.search(r'<body[^>]*>(.*?)</body>', html, re.IGNORECASE | re.DOTALL)
+    body_text = ""
+    if body_match:
+        body_content = body_match.group(1)
+        # Remove script, style, noscript tags
+        clean = re.sub(r'<script[^>]*>.*?</script>', '', body_content, flags=re.IGNORECASE | re.DOTALL)
+        clean = re.sub(r'<style[^>]*>.*?</style>', '', clean, flags=re.IGNORECASE | re.DOTALL)
+        clean = re.sub(r'<noscript[^>]*>.*?</noscript>', '', clean, flags=re.IGNORECASE | re.DOTALL)
+        # Extract text content
+        body_text = re.sub(r'<[^>]+>', '', clean)
+        body_text = re.sub(r'\s+', ' ', body_text).strip()
+    body_is_mostly_empty = len(body_text) < 200
+    
+    # Check for JS framework markers
+    framework_patterns = [
+        r'data-reactroot',
+        r'__NEXT_DATA__',
+        r'ng-app',
+        r'data-v-',
+        r'__svelte',
+    ]
+    framework_detected = any(re.search(pattern, html, re.IGNORECASE) for pattern in framework_patterns)
+    
+    # Check for substantial content in noscript
+    content_in_noscript = False
+    if has_noscript:
+        noscript_matches = re.findall(r'<noscript[^>]*>(.*?)</noscript>', html, re.IGNORECASE | re.DOTALL)
+        for noscript_content in noscript_matches:
+            text = re.sub(r'<[^>]+>', '', noscript_content)
+            text = re.sub(r'\s+', ' ', text).strip()
+            if len(text) > 50:
+                content_in_noscript = True
+                break
+    
+    # Check for SPA root pattern: single <div id="root"> or <div id="app"> with minimal content
+    has_spa_root = False
+    spa_root_patterns = [r'<div[^>]+id=["\']root["\'][^>]*>', r'<div[^>]+id=["\']app["\'][^>]*>']
+    for pattern in spa_root_patterns:
+        if re.search(pattern, html, re.IGNORECASE):
+            has_spa_root = True
+            break
+    
+    return {
+        "has_noscript_fallback": has_noscript,
+        "body_is_mostly_empty": body_is_mostly_empty,
+        "framework_detected": framework_detected,
+        "content_in_noscript": content_in_noscript,
+        "has_spa_root": has_spa_root,
+    }
 
 
 # --------------------------------------------------------------------------
@@ -281,7 +318,7 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int) ->
     pages_sampled = min(len(urls), max_pages)
     sample_urls = urls[:pages_sampled]
     
-    # Track fact classes across pages
+    # Track fact classes and JS render signals across pages
     raw_facts = {
         'heading': [],
         'body': [],
@@ -291,15 +328,7 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int) ->
         'nav_links': []
     }
     
-    rendered_facts = {
-        'heading': [],
-        'body': [],
-        'price': [],
-        'availability': [],
-        'specs': [],
-        'nav_links': []
-    }
-    
+    js_signals = []
     image_locked_count = 0
     no_answer_count = 0
     
@@ -317,16 +346,9 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int) ->
         raw_facts['specs'].append(extract_specifications(raw_html))
         raw_facts['nav_links'].append(extract_navigation_links(raw_html))
         
-        # Fetch rendered DOM if playwright available
-        if PLAYWRIGHT_AVAILABLE:
-            rendered_html, rendered_err = fetch_rendered_dom(url, timeout)
-            if not rendered_err and rendered_html:
-                rendered_facts['heading'].append(extract_primary_heading(rendered_html))
-                rendered_facts['body'].append(extract_main_body_text(rendered_html))
-                rendered_facts['price'].append(extract_price(rendered_html))
-                rendered_facts['availability'].append(extract_availability(rendered_html))
-                rendered_facts['specs'].append(extract_specifications(rendered_html))
-                rendered_facts['nav_links'].append(extract_navigation_links(rendered_html))
+        # Detect JS render signals
+        signals = detect_js_render_signals(raw_html)
+        js_signals.append(signals)
         
         # RE-05: Check for image-locked facts
         # Look for images with price/spec keywords in alt text but no nearby text
@@ -341,116 +363,182 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int) ->
             no_answer_count += 1
     
     # RE-01: Primary heading in raw HTML
-    if PLAYWRIGHT_AVAILABLE and rendered_facts['heading']:
-        missing_in_raw = sum(1 for i, h in enumerate(raw_facts['heading']) 
-                            if h is None and i < len(rendered_facts['heading']) and rendered_facts['heading'][i] is not None)
-        if missing_in_raw > 0:
-            checks.append({
-                'check_id': 'RE-01',
-                'title': 'Primary heading in raw HTML',
-                'status': 'fail',
-                'evidence': f'Primary heading absent from raw HTML on {missing_in_raw}/{pages_sampled} pages; present in rendered DOM.',
-                'severity_input': {
-                    'impact': 'degrades',
-                    'scope': 'section' if missing_in_raw > pages_sampled * 0.5 else 'sampled',
-                    'affected_count': missing_in_raw,
-                    'sample_size': pages_sampled
-                },
-                'suggested_action': {
-                    'summary': 'Render primary heading in server HTML, not just via JavaScript.',
-                    'mechanism': 'Makes the page\'s topic visible to non-rendering crawlers, improving fact extraction.',
-                    'effort': 'medium'
-                }
-            })
-        else:
-            checks.append({
-                'check_id': 'RE-01',
-                'title': 'Primary heading in raw HTML',
-                'status': 'pass',
-                'evidence': f'Primary heading present in raw HTML on all {pages_sampled} sampled pages.'
-            })
-    else:
+    missing_heading = sum(1 for h in raw_facts['heading'] if h is None)
+    missing_with_js = sum(1 for i, h in enumerate(raw_facts['heading']) 
+                          if h is None and i < len(js_signals) and 
+                          js_signals[i]['framework_detected'] and js_signals[i]['body_is_mostly_empty'])
+    
+    if missing_heading == 0:
         checks.append({
             'check_id': 'RE-01',
             'title': 'Primary heading in raw HTML',
-            'status': 'inconclusive',
-            'evidence': 'Playwright unavailable; cannot compare raw HTML to rendered DOM.'
+            'status': 'pass',
+            'evidence': f'Primary heading present in raw HTML on all {pages_sampled} sampled pages.'
+        })
+    elif missing_with_js > 0:
+        # Build signal list for evidence
+        signal_list = []
+        for i, h in enumerate(raw_facts['heading']):
+            if h is None and i < len(js_signals):
+                sig = js_signals[i]
+                if sig['framework_detected'] and sig['body_is_mostly_empty']:
+                    signals = []
+                    if sig['framework_detected']: signals.append('framework')
+                    if sig['body_is_mostly_empty']: signals.append('empty body')
+                    if sig['has_spa_root']: signals.append('SPA root')
+                    if signals and len(signal_list) < 3:  # limit to first 3 examples
+                        signal_list.append(', '.join(signals))
+        
+        checks.append({
+            'check_id': 'RE-01',
+            'title': 'Primary heading in raw HTML',
+            'status': 'fail',
+            'evidence': f'Primary heading absent from raw HTML on {missing_heading}/{pages_sampled} pages; JS framework detected (signals: {signal_list[0] if signal_list else "framework, empty body"}), suggesting server-side rendering gap.',
+            'severity_input': {
+                'impact': 'degrades',
+                'scope': 'section' if missing_heading > pages_sampled * 0.5 else 'sampled',
+                'affected_count': missing_heading,
+                'sample_size': pages_sampled
+            },
+            'suggested_action': {
+                'summary': 'Render primary heading in server HTML, not just via JavaScript.',
+                'mechanism': 'Makes the page\'s topic visible to non-rendering crawlers, improving fact extraction.',
+                'effort': 'medium'
+            }
+        })
+    else:
+        # Missing but no JS signals
+        checks.append({
+            'check_id': 'RE-01',
+            'title': 'Primary heading in raw HTML',
+            'status': 'fail',
+            'evidence': f'Primary heading absent from raw HTML on {missing_heading}/{pages_sampled} pages; no JS render signals detected, may be a markup issue.',
+            'severity_input': {
+                'impact': 'degrades',
+                'scope': 'sampled',
+                'affected_count': missing_heading,
+                'sample_size': pages_sampled
+            },
+            'suggested_action': {
+                'summary': 'Add primary heading (h1) to page markup.',
+                'mechanism': 'Makes the page\'s topic visible to crawlers and improves accessibility.',
+                'effort': 'low'
+            }
         })
     
     # RE-02: Body content server-rendered
-    if PLAYWRIGHT_AVAILABLE and rendered_facts['body']:
-        missing_body = sum(1 for i, b in enumerate(raw_facts['body']) 
-                          if (b is None or len(b) < 100) and i < len(rendered_facts['body']) 
-                          and rendered_facts['body'][i] and len(rendered_facts['body'][i]) > 500)
-        if missing_body > 0:
-            checks.append({
-                'check_id': 'RE-02',
-                'title': 'Body content server-rendered',
-                'status': 'fail',
-                'evidence': f'Main text block absent or minimal in raw HTML on {missing_body}/{pages_sampled} pages; substantial content in rendered DOM.',
-                'severity_input': {
-                    'impact': 'blocks',
-                    'scope': 'sitewide' if missing_body > pages_sampled * 0.8 else 'section',
-                    'affected_count': missing_body,
-                    'sample_size': pages_sampled
-                },
-                'suggested_action': {
-                    'summary': 'Server-render main content instead of client-side assembly.',
-                    'mechanism': 'Prevents complete invisibility to non-rendering crawlers.',
-                    'effort': 'high'
-                }
-            })
-        else:
-            checks.append({
-                'check_id': 'RE-02',
-                'title': 'Body content server-rendered',
-                'status': 'pass',
-                'evidence': f'Main content present in raw HTML on all {pages_sampled} sampled pages.'
-            })
-    else:
+    minimal_body = sum(1 for b in raw_facts['body'] if b is None or len(b) < 200)
+    minimal_with_js = sum(1 for i, b in enumerate(raw_facts['body']) 
+                          if (b is None or len(b) < 200) and i < len(js_signals) and 
+                          js_signals[i]['framework_detected'] and js_signals[i]['body_is_mostly_empty'])
+    
+    if minimal_body == 0:
         checks.append({
             'check_id': 'RE-02',
             'title': 'Body content server-rendered',
-            'status': 'inconclusive',
-            'evidence': 'Playwright unavailable; cannot compare raw HTML to rendered DOM.'
+            'status': 'pass',
+            'evidence': f'Main content present in raw HTML on all {pages_sampled} sampled pages.'
+        })
+    elif minimal_with_js > 0:
+        # Build signal list for evidence
+        signal_examples = []
+        for i, b in enumerate(raw_facts['body']):
+            if (b is None or len(b) < 200) and i < len(js_signals):
+                sig = js_signals[i]
+                if sig['framework_detected'] and sig['body_is_mostly_empty']:
+                    signals = []
+                    if sig['framework_detected']: signals.append('framework')
+                    if sig['body_is_mostly_empty']: signals.append('empty body')
+                    if sig['has_spa_root']: signals.append('SPA root')
+                    if signals and len(signal_examples) < 1:  # Just first example
+                        signal_examples.append(', '.join(signals))
+        
+        checks.append({
+            'check_id': 'RE-02',
+            'title': 'Body content server-rendered',
+            'status': 'fail',
+            'evidence': f'Main body text minimal or absent in raw HTML on {minimal_body}/{pages_sampled} pages; JS framework signals detected ({signal_examples[0] if signal_examples else "framework, empty body"}), indicating content is client-assembled.',
+            'severity_input': {
+                'impact': 'blocks',
+                'scope': 'sitewide' if minimal_body > pages_sampled * 0.8 else 'section',
+                'affected_count': minimal_body,
+                'sample_size': pages_sampled
+            },
+            'suggested_action': {
+                'summary': 'Server-render main content instead of client-side assembly.',
+                'mechanism': 'Prevents complete invisibility to non-rendering crawlers.',
+                'effort': 'high'
+            }
+        })
+    else:
+        # Minimal but no JS signals
+        checks.append({
+            'check_id': 'RE-02',
+            'title': 'Body content server-rendered',
+            'status': 'fail',
+            'evidence': f'Main body text minimal on {minimal_body}/{pages_sampled} pages.',
+            'severity_input': {
+                'impact': 'degrades',
+                'scope': 'sampled',
+                'affected_count': minimal_body,
+                'sample_size': pages_sampled
+            },
+            'suggested_action': {
+                'summary': 'Add substantial text content to page body.',
+                'mechanism': 'Improves content extractability for crawlers.',
+                'effort': 'medium'
+            }
         })
     
     # RE-03: Price in raw HTML (ecommerce only)
     if site_type == 'ecommerce':
-        if PLAYWRIGHT_AVAILABLE and rendered_facts['price']:
-            missing_price = sum(1 for i, p in enumerate(raw_facts['price']) 
-                               if p is None and i < len(rendered_facts['price']) and rendered_facts['price'][i] is not None)
-            if missing_price > 0:
-                checks.append({
-                    'check_id': 'RE-03',
-                    'title': 'Price in raw HTML',
-                    'status': 'fail',
-                    'evidence': f'Price absent from raw HTML on {missing_price}/{pages_sampled} pages; present in rendered DOM.',
-                    'severity_input': {
-                        'impact': 'distorts',
-                        'scope': 'section' if missing_price > pages_sampled * 0.5 else 'sampled',
-                        'affected_count': missing_price,
-                        'sample_size': pages_sampled
-                    },
-                    'suggested_action': {
-                        'summary': 'Include price in server-rendered HTML.',
-                        'mechanism': 'Prevents crawlers from missing or misquoting product pricing.',
-                        'effort': 'medium'
-                    }
-                })
-            else:
-                checks.append({
-                    'check_id': 'RE-03',
-                    'title': 'Price in raw HTML',
-                    'status': 'pass',
-                    'evidence': f'Price present in raw HTML where expected ({pages_sampled} pages sampled).'
-                })
-        else:
+        missing_price = sum(1 for p in raw_facts['price'] if p is None)
+        missing_price_with_js = sum(1 for i, p in enumerate(raw_facts['price']) 
+                                    if p is None and i < len(js_signals) and 
+                                    js_signals[i]['framework_detected'] and js_signals[i]['body_is_mostly_empty'])
+        
+        if missing_price == 0:
             checks.append({
                 'check_id': 'RE-03',
                 'title': 'Price in raw HTML',
-                'status': 'inconclusive',
-                'evidence': 'Playwright unavailable; cannot compare raw HTML to rendered DOM.'
+                'status': 'pass',
+                'evidence': f'Price present in raw HTML where expected ({pages_sampled} pages sampled).'
+            })
+        elif missing_price_with_js > pages_sampled * 0.5:
+            checks.append({
+                'check_id': 'RE-03',
+                'title': 'Price in raw HTML',
+                'status': 'fail',
+                'evidence': f'Price absent from raw HTML on {missing_price}/{pages_sampled} pages; JS signals suggest dynamic price injection.',
+                'severity_input': {
+                    'impact': 'distorts',
+                    'scope': 'section',
+                    'affected_count': missing_price,
+                    'sample_size': pages_sampled
+                },
+                'suggested_action': {
+                    'summary': 'Include price in server-rendered HTML.',
+                    'mechanism': 'Prevents crawlers from missing or misquoting product pricing.',
+                    'effort': 'medium'
+                }
+            })
+        elif missing_price > 0:
+            checks.append({
+                'check_id': 'RE-03',
+                'title': 'Price in raw HTML',
+                'status': 'fail',
+                'evidence': f'Price absent from raw HTML on {missing_price}/{pages_sampled} pages.',
+                'severity_input': {
+                    'impact': 'distorts',
+                    'scope': 'sampled',
+                    'affected_count': missing_price,
+                    'sample_size': pages_sampled
+                },
+                'suggested_action': {
+                    'summary': 'Include price in server-rendered HTML.',
+                    'mechanism': 'Prevents crawlers from missing product pricing.',
+                    'effort': 'medium'
+                }
             })
     else:
         checks.append({
@@ -462,40 +550,53 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int) ->
     
     # RE-04: Availability in raw HTML (ecommerce only)
     if site_type == 'ecommerce':
-        if PLAYWRIGHT_AVAILABLE and rendered_facts['availability']:
-            missing_avail = sum(1 for i, a in enumerate(raw_facts['availability']) 
-                               if a is None and i < len(rendered_facts['availability']) and rendered_facts['availability'][i] is not None)
-            if missing_avail > 0:
-                checks.append({
-                    'check_id': 'RE-04',
-                    'title': 'Availability in raw HTML',
-                    'status': 'fail',
-                    'evidence': f'Stock availability absent from raw HTML on {missing_avail}/{pages_sampled} pages; present in rendered DOM.',
-                    'severity_input': {
-                        'impact': 'distorts',
-                        'scope': 'section' if missing_avail > pages_sampled * 0.5 else 'sampled',
-                        'affected_count': missing_avail,
-                        'sample_size': pages_sampled
-                    },
-                    'suggested_action': {
-                        'summary': 'Include availability status in server-rendered HTML.',
-                        'mechanism': 'Prevents crawlers from reporting incorrect stock status.',
-                        'effort': 'medium'
-                    }
-                })
-            else:
-                checks.append({
-                    'check_id': 'RE-04',
-                    'title': 'Availability in raw HTML',
-                    'status': 'pass',
-                    'evidence': f'Availability status present in raw HTML where expected ({pages_sampled} pages sampled).'
-                })
-        else:
+        missing_avail = sum(1 for a in raw_facts['availability'] if a is None)
+        missing_avail_with_js = sum(1 for i, a in enumerate(raw_facts['availability']) 
+                                    if a is None and i < len(js_signals) and 
+                                    js_signals[i]['framework_detected'] and js_signals[i]['body_is_mostly_empty'])
+        
+        if missing_avail == 0:
             checks.append({
                 'check_id': 'RE-04',
                 'title': 'Availability in raw HTML',
-                'status': 'inconclusive',
-                'evidence': 'Playwright unavailable; cannot compare raw HTML to rendered DOM.'
+                'status': 'pass',
+                'evidence': f'Availability status present in raw HTML where expected ({pages_sampled} pages sampled).'
+            })
+        elif missing_avail_with_js > pages_sampled * 0.5:
+            checks.append({
+                'check_id': 'RE-04',
+                'title': 'Availability in raw HTML',
+                'status': 'fail',
+                'evidence': f'Stock availability absent from raw HTML on {missing_avail}/{pages_sampled} pages; JS signals suggest dynamic availability injection.',
+                'severity_input': {
+                    'impact': 'distorts',
+                    'scope': 'section',
+                    'affected_count': missing_avail,
+                    'sample_size': pages_sampled
+                },
+                'suggested_action': {
+                    'summary': 'Include availability status in server-rendered HTML.',
+                    'mechanism': 'Prevents crawlers from reporting incorrect stock status.',
+                    'effort': 'medium'
+                }
+            })
+        elif missing_avail > 0:
+            checks.append({
+                'check_id': 'RE-04',
+                'title': 'Availability in raw HTML',
+                'status': 'fail',
+                'evidence': f'Stock availability absent from raw HTML on {missing_avail}/{pages_sampled} pages.',
+                'severity_input': {
+                    'impact': 'distorts',
+                    'scope': 'sampled',
+                    'affected_count': missing_avail,
+                    'sample_size': pages_sampled
+                },
+                'suggested_action': {
+                    'summary': 'Include availability status in server-rendered HTML.',
+                    'mechanism': 'Prevents crawlers from missing stock status.',
+                    'effort': 'medium'
+                }
             })
     else:
         checks.append({
@@ -590,8 +691,7 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int) ->
     return {
         'checks': checks,
         'pages_sampled': pages_sampled,
-        'degraded': not PLAYWRIGHT_AVAILABLE,
-        'degraded_reason': 'Playwright not available; render-dependent checks marked inconclusive' if not PLAYWRIGHT_AVAILABLE else None
+        'degraded': False
     }
 
 
@@ -629,9 +729,6 @@ def main():
         },
         'checks': result['checks']
     }
-    
-    if result['degraded_reason']:
-        output['run']['degraded_reason'] = result['degraded_reason']
     
     with open(args.out, 'w', encoding='utf-8') as f:
         json.dump(output, f, indent=2)
