@@ -41,7 +41,27 @@ Before any check runs, decide the site type: `ecommerce`, `editorial`, `saas`, `
 
 This step is the single most important defence against false positives. Flagging a missing `Product` schema on a documentation site is a wrong answer, not a strict one. Pass `site_type` down to every sub-skill and let each suppress checks marked not applicable for that type. When classification is genuinely ambiguous, use `unknown` — sub-skills then run only their type-independent checks.
 
-### 3. Build one shared crawl sample
+### 3. Pass site_type to all sub-skills
+
+`crawl-access-audit` outputs the detected `site_type` in its JSON at
+`target.site_type`. After running it, read that value:
+
+```bash
+python skills/crawl-access-audit/scripts/check_access.py \
+  --url <url> --out run/crawl-access.json
+```
+
+Then extract:
+```bash
+site_type=$(python -c "import json; print(json.load(open('run/crawl-access.json'))['target']['site_type'])")
+```
+
+Pass this as `--site-type $site_type` to every subsequent sub-skill invocation.
+Do not ask the user for site_type and do not default to `unknown` — it is
+determined automatically by `crawl-access-audit`. If `target.site_type` is
+missing or the file could not be read, fall back to `unknown`.
+
+### 4. Build one shared crawl sample
 
 Discover URLs once and reuse the sample across all sub-skills. Re-crawling per skill wastes the time budget and hits the site harder than necessary.
 
@@ -49,15 +69,15 @@ Source order: `Sitemap:` entries in robots.txt, then `/sitemap.xml`, then homepa
 
 Respect robots.txt for every fetch. Reading and reporting on robots.txt itself is always permitted; obeying its `Disallow` rules while crawling is mandatory.
 
-### 4. Run the sub-skills
+### 5. Run the sub-skills
 
 Run all five. Each emits the shared contract in `schemas/check-output.schema.json`. If a sub-skill fails outright, record its checks as `inconclusive` and continue — one broken skill must never abort the audit.
 
-### 5. Assign severity
+### 6. Assign severity
 
 Sub-skills report `impact` and `scope`; they never assign severity themselves. Derive it from the matrix in `references/severity-rules.md` so two skills reporting comparable damage always produce the same severity. Read that file before composing.
 
-### 6. Dedupe and merge
+### 7. Dedupe and merge
 
 Different stages often observe one underlying cause. Merge when the root cause is the same, keeping the upstream finding and folding the downstream evidence into it. Common cases:
 
@@ -66,19 +86,19 @@ Different stages often observe one underlying cause. Merge when the root cause i
 
 Merging matters because a leader who sees 14 findings that are really 4 problems cannot prioritize.
 
-### 7. Order findings
+### 8. Order findings
 
 Sort by funnel stage first (`accessible`, `readable`, `understood`, `trusted`, `post-click`), then by severity within stage. Upstream breaks first, because fixing them is what makes downstream work pay off.
 
-### 8. Add proactive recommendations
+### 9. Add proactive recommendations
 
 Read `references/proactive-recommendations.md` and include the ones that apply and are not already covered by a finding. The brief asks for improvements beyond detected defects and scores them separately. Two to five relevant ones beat a dump of everything.
 
-### 9. Attach a monitoring plan
+### 10. Attach a monitoring plan
 
 For each category of finding, state the metric, how to sample it, and the cadence. A fix nobody can verify is not finished.
 
-### 10. Emit the report
+### 11. Emit the report
 
 Validate against `schemas/audit-report.schema.json`. Write JSON to `audit-report.json`. Also render a short Markdown summary — the brief requires a non-expert to be able to act on it, and raw JSON is not that.
 
