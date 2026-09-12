@@ -29,6 +29,11 @@
         "started_at": { "type": "string", "format": "date-time" },
         "finished_at": { "type": "string", "format": "date-time" },
         "pages_sampled": { "type": "integer" },
+        "sample_urls": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "The shared page sample. Emitted by crawl-access-audit and passed to every other sub-skill via --urls-file, so all skills report over identical pages and the site is crawled once rather than once per skill."
+        },
         "degraded": {
           "type": "boolean",
           "description": "True when an optional dependency was unavailable and some checks were skipped. The run still succeeds."

@@ -1,0 +1,10 @@
+# Generated audit output
+run/
+audit-report.json
+audit-report.md
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/

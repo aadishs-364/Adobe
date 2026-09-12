@@ -47,7 +47,7 @@ This document defines the six fact classes used in render-extractability diffing
 
 **How to locate in rendered DOM:**
 - Same approach after JavaScript execution
-- Ignore lazy-loaded content that hasn't appeared yet (use a settled state, e.g., `networkidle` in playwright)
+- Ignore lazy-loaded content that hasn't appeared yet
 
 **What "absent" means:**
 - Longest text block in raw HTML is under 100 characters
@@ -171,12 +171,18 @@ This document defines the six fact classes used in render-extractability diffing
 For each fact class on each sampled page:
 
 1. Extract from raw HTML
-2. Extract from rendered DOM (if playwright available)
+2. Extract from the rendered DOM, when a rendered view is available
 3. Compare:
    - **Pass:** present in raw, regardless of rendered state
    - **Pass:** absent from both (page doesn't contain this fact)
    - **Fail (render gap):** absent from raw, present in rendered
    - **Inconclusive:** cannot fetch rendered DOM
+
+The bundled script does not execute JavaScript. It infers a render gap from
+raw-HTML signals — a near-empty `<body>` beside a large hydration payload, or a
+fact class the page's own markup claims but whose value never appears in raw
+HTML. This matches what a non-rendering AI crawler sees. When the signals are
+ambiguous the check reports `inconclusive` rather than guessing.
 
 **Never flag:** 
 - Differences in formatting, order, or styling

@@ -531,7 +531,7 @@ def run_checks(start_url, site_type="unknown", max_pages=25, timeout=10):
             f"No noindex directive found across {sample_n} sampled pages.",
         ))
 
-    return finish(site, start_url, site_type, started, sample_n, checks)
+    return finish(site, start_url, site_type, started, sample_n, checks, urls)
 
 
 def scope_from_rate(rate: float) -> str:
@@ -588,7 +588,7 @@ def collect_urls(origin, sitemap_urls, home_html, max_pages, timeout):
     return sample[:max_pages]
 
 
-def finish(site, start_url, site_type, started, sample_n, checks):
+def finish(site, start_url, site_type, started, sample_n, checks, sample_urls=None):
     return {
         "skill": "crawl-access-audit",
         "target": {"site": site, "start_url": start_url, "site_type": site_type},
@@ -597,6 +597,10 @@ def finish(site, start_url, site_type, started, sample_n, checks):
             "finished_at": datetime.now(timezone.utc).isoformat(),
             "pages_sampled": sample_n,
             "degraded": False,
+            # The shared page sample. Downstream skills read this via --urls-file
+            # rather than re-crawling, so all five skills report over the same
+            # pages and the site is crawled once instead of five times.
+            "sample_urls": sample_urls or [],
         },
         "checks": checks,
     }
