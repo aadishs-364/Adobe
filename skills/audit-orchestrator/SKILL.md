@@ -65,13 +65,33 @@ missing or the file could not be read, fall back to `unknown`.
 
 Discover URLs once and reuse the sample across all sub-skills. Re-crawling per skill wastes the time budget and hits the site harder than necessary.
 
+`crawl-access-audit` builds this sample as a side effect of its own checks and
+writes it to `run.sample_urls` in its JSON. Every other sub-skill accepts
+`--urls-file` pointing at that JSON and audits exactly those pages.
+
 Source order: `Sitemap:` entries in robots.txt, then `/sitemap.xml`, then homepage links. Stratify the sample so it spans page templates rather than 25 near-identical product pages — take homepage, a category or index page, several detail pages, and any about/contact/pricing page. Findings generalize only if the sample does.
 
 Respect robots.txt for every fetch. Reading and reporting on robots.txt itself is always permitted; obeying its `Disallow` rules while crawling is mandatory.
 
 ### 5. Run the sub-skills
 
-Run all five. Each emits the shared contract in `schemas/check-output.schema.json`. If a sub-skill fails outright, record its checks as `inconclusive` and continue — one broken skill must never abort the audit.
+Run all five. `crawl-access-audit` must run first, since it produces both
+`site_type` and the shared sample. Pass **both** to the remaining four:
+
+```bash
+python skills/<skill>/scripts/<script>.py \
+  --url <url> --site-type $site_type \
+  --urls-file run/crawl-access.json \
+  --max-pages 25 --timeout 10 --out run/<skill>.json
+```
+
+Omitting `--urls-file` is a correctness bug, not a shortcut: the skill then
+audits only the start URL and reports its result as though it described the
+whole site, which manufactures false positives at exactly the checks that
+matter most. A homepage with no `Article` schema is not an editorial site
+missing `Article` schema.
+
+Each emits the shared contract in `schemas/check-output.schema.json`. If a sub-skill fails outright, record its checks as `inconclusive` and continue — one broken skill must never abort the audit.
 
 ### 6. Assign severity
 

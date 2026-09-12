@@ -634,6 +634,27 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int, is
     }
 
 
+def load_sample(urls_file, start_url: str, max_pages: int) -> list[str]:
+    """Load the shared page sample emitted by crawl-access-audit.
+
+    Falls back to the start URL alone when no sample is supplied, so the script
+    still runs standalone -- but evidence will then read "1 page", which is why
+    the orchestrator always passes --urls-file.
+    """
+    if not urls_file:
+        return [start_url]
+    try:
+        with open(urls_file, encoding='utf-8') as f:
+            urls = json.load(f).get('run', {}).get('sample_urls') or []
+    except (OSError, ValueError, AttributeError):
+        return [start_url]
+    if not urls:
+        return [start_url]
+    if start_url not in urls:
+        urls = [start_url] + urls
+    return urls[:max_pages]
+
+
 def main():
     parser = argparse.ArgumentParser(description='Structured data and entity audit')
     parser.add_argument('--url', required=True, help='Start URL')
@@ -641,6 +662,7 @@ def main():
     parser.add_argument('--site-type', required=True, choices=['ecommerce', 'editorial', 'saas', 'local-business', 'brochure', 'unknown'])
     parser.add_argument('--max-pages', type=int, default=25, help='Maximum pages to sample')
     parser.add_argument('--timeout', type=int, default=10, help='Request timeout in seconds')
+    parser.add_argument('--urls-file', help='crawl-access-audit JSON holding the shared page sample')
     args = parser.parse_args()
     
     started_at = datetime.now(timezone.utc)
@@ -652,9 +674,8 @@ def main():
         parsed = parse.urlparse(url)
         return parsed.netloc == parsed_start.netloc and parsed.path in ('', '/')
     
-    # For now, just check the provided URL
-    urls = [args.url]
-    
+    urls = load_sample(args.urls_file, args.url, args.max_pages)
+
     result = run_checks(urls, args.site_type, args.max_pages, args.timeout, is_homepage)
     
     finished_at = datetime.now(timezone.utc)
