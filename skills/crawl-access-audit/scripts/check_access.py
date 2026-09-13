@@ -25,6 +25,7 @@ import re
 import sys
 import time
 from datetime import datetime, timezone
+from functools import lru_cache
 from urllib import error, parse, request
 
 # --------------------------------------------------------------------------
@@ -55,6 +56,34 @@ AI_CRAWLERS = {
 
 AUDIT_UA_SUFFIX = " (+brand-ai-readiness-audit; read-only diagnostic)"
 
+# Wall-clock budget. urlopen's timeout is per-socket, so a slow site with a
+# large sample can overrun the marketplace's 5-minute ceiling even though no
+# single request misbehaved. When the deadline passes we stop fetching and
+# report over the pages actually retrieved -- degraded coverage, honestly
+# counted, rather than a run that blows the budget.
+_DEADLINE = None
+
+
+def set_deadline(seconds: float) -> None:
+    global _DEADLINE
+    _DEADLINE = time.monotonic() + seconds
+
+
+def out_of_time() -> bool:
+    return _DEADLINE is not None and time.monotonic() >= _DEADLINE
+
+
+def clamp_timeout(timeout: int) -> float:
+    """Shrink the socket timeout so one request cannot outlive the budget.
+
+    Checking the deadline only at the top of the loop is not enough: a request
+    started one second before the deadline still gets the full socket timeout,
+    so the run overshoots by however long the slowest page takes to hang up.
+    """
+    if _DEADLINE is None:
+        return timeout
+    return max(2.0, min(float(timeout), _DEADLINE - time.monotonic()))
+
 
 # --------------------------------------------------------------------------
 # HTTP helpers
@@ -75,7 +104,7 @@ def fetch(url: str, ua: str, timeout: int = 10, retries: int = 1):
             "Accept-Language": "en-US,en;q=0.9",
         })
         try:
-            with request.urlopen(req, timeout=timeout) as resp:
+            with request.urlopen(req, timeout=clamp_timeout(timeout)) as resp:
                 raw = resp.read(600_000)
                 charset = resp.headers.get_content_charset() or "utf-8"
                 return (
@@ -93,8 +122,10 @@ def fetch(url: str, ua: str, timeout: int = 10, retries: int = 1):
             return e.code, dict(e.headers or {}), body, None
         except Exception as e:  # transport-level: DNS, TLS, timeout, reset
             last_err = f"{type(e).__name__}: {e}"
-            if attempt < retries:
+            if attempt < retries and not out_of_time():
                 time.sleep(1.0)
+            else:
+                break
     return None, {}, "", last_err
 
 
@@ -159,17 +190,61 @@ def group_for_agent(groups, agent: str):
     return best or wildcard
 
 
+@lru_cache(maxsize=512)
+def rule_pattern(pattern: str):
+    """Compile a robots.txt path pattern into a prefix-matching regex.
+
+    `*` matches any sequence; a trailing `$` anchors the end of the path;
+    otherwise the rule matches any path that begins with it.
+
+    Truncating the pattern at the first `*` and prefix-matching the literal
+    remainder -- the obvious shortcut -- is wrong in a way that manufactures
+    critical findings: 'Disallow: /*/collections/*sort_by*' truncates to '/',
+    which every path on the site starts with, so a narrow rule about sorted
+    collection URLs reads as a site-wide block of every AI crawler.
+    """
+    anchored = pattern.endswith("$")
+    body = pattern[:-1] if anchored else pattern
+    regex = "".join(".*" if ch == "*" else re.escape(ch) for ch in body)
+    return re.compile(regex + ("$" if anchored else ""))
+
+
+UTILITY_PATH_RE = re.compile(
+    r"^/(?:[a-z]{2}(?:-[a-z]{2})?/)?"
+    r"(?:search|find|cart|bag|basket|checkout|login|signin|sign-in|logout|signout|"
+    r"register|signup|sign-up|account|my-account|profile|wishlist|compare|"
+    r"password|reset|preview|print|tag|tags)(?:/|$|\?)",
+    re.IGNORECASE)
+
+
+def is_utility_path(url: str) -> bool:
+    """True for pages that exist to operate the site rather than to be read.
+
+    Search results, carts and account screens are *supposed* to carry noindex,
+    so counting them as indexability defects reports correct configuration as a
+    problem -- and on a store, /search is almost always in the sample.
+    """
+    return bool(UTILITY_PATH_RE.match(parse.urlsplit(url).path or "/"))
+
+
 def path_allowed(group, path: str):
-    """Longest-match rule wins. Returns (allowed, matched_rule_or_None)."""
+    """Longest matching rule wins; allow beats disallow at equal length.
+
+    Returns (allowed, matched_rule_or_None).
+    """
     if not group:
         return True, None
     best, best_len = None, -1
     for allow, pattern, line in group["rules"]:
         if pattern == "":
             continue
-        literal = pattern.split("*", 1)[0]
-        if path.startswith(literal) and len(literal) > best_len:
-            best, best_len = (allow, pattern, line), len(literal)
+        if not rule_pattern(pattern).match(path):
+            continue
+        # Specificity is the length of the rule itself, per the robots
+        # convention. Allow wins ties so an explicit carve-out inside a
+        # disallowed tree is honoured.
+        if len(pattern) > best_len or (len(pattern) == best_len and allow):
+            best, best_len = (allow, pattern, line), len(pattern)
     if best is None:
         return True, None
     return best[0], best
@@ -207,76 +282,117 @@ def check(check_id, title, status, evidence, impact=None, scope=None,
 # --------------------------------------------------------------------------
 
 
-def classify_site_type(html: str, urls: list[str]) -> str:
+def classify_site_type(html: str, urls: list[str], origin: str = "") -> str:
     """Infer site type from homepage HTML and sampled URLs.
-    
-    Returns one of: 'ecommerce', 'editorial', 'saas', 'local-business', 'brochure', 'unknown'.
-    Signal-based classification, order matters — first match wins.
+
+    Returns one of: 'ecommerce', 'editorial', 'saas', 'local-business',
+    'brochure', 'unknown'.
+
+    Weighted scoring, not first-match-wins. A single weak signal must never
+    decide the type: a lone currency symbol appears on payment processors,
+    donation pages and news articles about money, and classifying those as
+    ecommerce makes every downstream skill demand Product schema that should
+    not exist. URL structure is strong evidence because it reflects how the
+    site is actually organised; isolated keywords are weak because any page can
+    mention them. When nothing scores clearly we return 'unknown', which
+    suppresses type-specific checks -- a deliberately safe answer.
     """
-    # 1. ecommerce — cart/checkout/product URLs, price patterns, or buy forms
-    ecommerce_url_patterns = ["/cart", "/checkout", "/product/", "/shop/"]
-    if any(pattern in url.lower() for url in urls for pattern in ecommerce_url_patterns):
-        return "ecommerce"
-    
-    # Price patterns: $, €, £ followed by digits
-    price_pattern = re.compile(r'[$€£]\s*\d')
-    if price_pattern.search(html):
-        return "ecommerce"
-    
-    # Form with add-to-cart or buy-now
-    if re.search(r'<form[^>]*>', html, re.I):
-        form_section = html[max(0, html.lower().find('<form')):]
-        if 'add-to-cart' in form_section.lower() or 'buy-now' in form_section.lower():
-            return "ecommerce"
-    
-    # 2. editorial — article/post/news/blog URLs, time tags, or author bylines
-    editorial_url_patterns = ["/article/", "/post/", "/news/", "/blog/"]
-    if any(pattern in url.lower() for url in urls for pattern in editorial_url_patterns):
-        return "editorial"
-    
-    # <time> tags with datetime attribute
+    html_lower = (html or "").lower()
+    # Score against the homepage's own links as well as the sampled pages. The
+    # sample is drawn from the sitemap, and a sitemap can be dominated by one
+    # section -- stripe.com's is almost entirely /legal and locale homepages, so
+    # the sample alone shows none of the /pricing and /docs structure that makes
+    # it recognisably a SaaS site. The navigation a site puts on its homepage is
+    # a direct statement of what it considers itself to be.
+    nav_links = re.findall(r'href=["\']([^"\'#]+)["\']', html or "")
+
+    # Only the site's own URLs describe how the site is organised. An outbound
+    # link says what the site links to, which is a different claim entirely --
+    # and it is the claim that broke this: the Google Play app badge that
+    # nps.gov and wikipedia.org both carry links to
+    # play.google.com/store/apps/..., whose path contains "/store/", which
+    # scored both a government agency and an encyclopaedia as ecommerce and
+    # made every downstream skill demand prices, stock and Product schema.
+    # Matched on the registrable domain rather than the exact host, because a
+    # site's own structure routinely lives on subdomains -- stripe.com keeps its
+    # documentation on docs.stripe.com, and dropping it reclassified a developer
+    # platform as a publisher.
+    own_domain = ".".join((parse.urlsplit(origin).hostname or "").split(".")[-2:])
+
+    def own_path(u: str) -> str:
+        parts = parse.urlsplit(u)
+        host = parts.hostname or ""
+        if host and own_domain and not (host == own_domain or host.endswith("." + own_domain)):
+            return ""
+        return parts.path.lower() or "/"
+
+    paths = [p for p in (own_path(u) for u in list(urls) + nav_links) if p]
+    joined_urls = " ".join(paths)
+    scores = {k: 0 for k in ("ecommerce", "editorial", "saas", "local-business", "brochure")}
+
+    def url_hits(patterns):
+        return sum(1 for p in patterns if p in joined_urls)
+
+    # --- ecommerce ---------------------------------------------------------
+    # Commerce path structures are the only strong ecommerce signal. Prices are
+    # corroboration, never proof.
+    cart_hits = url_hits(["/cart", "/checkout", "/basket", "/shop/", "/store/"])
+    catalogue_hits = url_hits(["/product/", "/products/", "/collections/", "/item/", "/sku/"])
+    scores["ecommerce"] += cart_hits * 3 + catalogue_hits * 3
+    if re.search(r'add[-_ ]?to[-_ ]?(cart|bag|basket)', html_lower):
+        scores["ecommerce"] += 3
+    if re.search(r'itemprop=["\']price["\']|"@type"\s*:\s*"(Product|Offer)"', html, re.I):
+        scores["ecommerce"] += 3
+    # Several distinct prices suggest a catalogue; one suggests a mention.
+    if len(set(re.findall(r'[$€£₹]\s?\d[\d,.]*', html or ""))) >= 4:
+        scores["ecommerce"] += 1
+
+    # --- editorial ---------------------------------------------------------
+    scores["editorial"] += url_hits(["/article/", "/articles/", "/post/", "/posts/",
+                                     "/news/", "/blog/", "/story/", "/stories/"]) * 3
+    # Dated URL segments (/2026/09/) are a strong publishing-cadence signal.
+    if re.search(r'/(19|20)\d{2}/\d{1,2}/', joined_urls):
+        scores["editorial"] += 3
+    if re.search(r'"@type"\s*:\s*"(Article|NewsArticle|BlogPosting)"', html, re.I):
+        scores["editorial"] += 3
     if re.search(r'<time[^>]+datetime=', html, re.I):
-        return "editorial"
-    
-    # Author byline pattern: "by [A-Z]"
-    if re.search(r'\bby [A-Z]', html):
-        return "editorial"
-    
-    # 3. saas — pricing/docs/signup/dashboard URLs or keywords
-    saas_url_patterns = ["/pricing", "/docs", "/signup", "/dashboard"]
-    if any(pattern in url.lower() for url in urls for pattern in saas_url_patterns):
-        return "saas"
-    
-    saas_keywords = ["free trial", "sign up", "dashboard"]
-    html_lower = html.lower()
-    if any(keyword in html_lower for keyword in saas_keywords):
-        return "saas"
-    
-    # 4. local-business — opening hours, phone numbers, or map embeds
-    local_keywords = ["opening hours", "open monday"]
-    if any(keyword in html_lower for keyword in local_keywords):
-        return "local-business"
-    
-    # Phone number pattern
-    phone_pattern = re.compile(r'\+?[\d\s\-\(\)]{7,15}')
-    if phone_pattern.search(html):
-        # Check if it looks like a real phone (has at least some digits)
-        if re.search(r'\d.*\d.*\d', html):
-            # Additional check for map embeds to strengthen signal
-            if 'maps.google' in html_lower or 'openstreetmap' in html_lower:
-                return "local-business"
-    
-    # Map embeds alone
-    if 'maps.google' in html_lower or 'openstreetmap' in html_lower:
-        return "local-business"
-    
-    # 5. brochure — about/contact/team/careers URLs AND none of the above matched
-    brochure_url_patterns = ["/about", "/contact", "/team", "/careers"]
-    if any(pattern in url.lower() for url in urls for pattern in brochure_url_patterns):
-        return "brochure"
-    
-    # 6. unknown — fallback
-    return "unknown"
+        scores["editorial"] += 1
+    if re.search(r'article:published_time|rel=["\']author["\']', html, re.I):
+        scores["editorial"] += 2
+
+    # --- saas --------------------------------------------------------------
+    scores["saas"] += url_hits(["/pricing", "/docs", "/documentation", "/signup",
+                                "/sign-up", "/dashboard", "/api", "/developers"]) * 3
+    if re.search(r'"@type"\s*:\s*"(SoftwareApplication|WebApplication)"', html, re.I):
+        scores["saas"] += 3
+    for kw in ("free trial", "start free", "request a demo", "book a demo", "api key"):
+        if kw in html_lower:
+            scores["saas"] += 2
+
+    # --- local-business ----------------------------------------------------
+    if re.search(r'"@type"\s*:\s*"(LocalBusiness|Restaurant|Store|Dentist|Hotel)"', html, re.I):
+        scores["local-business"] += 4
+    if re.search(r'opening hours|open (mon|tue|wed|thu|fri|sat|sun)|hours of operation', html_lower):
+        scores["local-business"] += 3
+    if re.search(r'"@type"\s*:\s*"PostalAddress"|itemprop=["\']address["\']', html, re.I):
+        scores["local-business"] += 2
+    if "maps.google" in html_lower or "openstreetmap" in html_lower:
+        scores["local-business"] += 1
+
+    # --- brochure ----------------------------------------------------------
+    # Weakest category by construction: every site has /about and /contact, so
+    # these only decide the answer when nothing else scored.
+    scores["brochure"] += url_hits(["/about", "/contact", "/team", "/careers", "/company"])
+
+    best = max(scores, key=lambda k: scores[k])
+    top = scores[best]
+    if top < 3:
+        return "unknown"
+    # An ambiguous tie between unrelated types is not a classification.
+    runners = sorted(scores.values(), reverse=True)
+    if len(runners) > 1 and runners[1] == top and best != "brochure":
+        return "unknown"
+    return best
 
 
 def run_checks(start_url, site_type="unknown", max_pages=25, timeout=10):
@@ -463,18 +579,25 @@ def run_checks(start_url, site_type="unknown", max_pages=25, timeout=10):
         ))
 
     # --- Build the page sample --------------------------------------------
-    urls = collect_urls(origin, sitemap_urls, home_html, max_pages, timeout)
+    # The sample is what every skill fetches, so the site's own crawl rules are
+    # applied here, once, rather than trusted to each caller.
+    urls = collect_urls(origin, sitemap_urls, home_html, max_pages, timeout,
+                        robots_group=group_for_agent(groups, "*"))
     sample_n = len(urls)
 
     # --- Classify site type if still unknown -------------------------------
     # Override only when passed-in site_type is "unknown"
     if site_type == "unknown":
-        site_type = classify_site_type(home_html, urls)
+        site_type = classify_site_type(home_html, urls, origin)
 
     # --- CA-07 / CA-08: per-page access and indexability -------------------
     non_200, noindex_pages = [], []
+    fetched_ok = 0
     for u in urls:
+        if out_of_time():
+            break
         s, h, body, _e = fetch(u, BROWSER_UA, timeout, retries=0)
+        fetched_ok += 1
         if s != 200:
             non_200.append((u, s))
             continue
@@ -485,7 +608,15 @@ def run_checks(start_url, site_type="unknown", max_pages=25, timeout=10):
         meta_val = (meta.group(1).lower() if meta else "")
         if "noindex" in x_robots or "noindex" in meta_val:
             src = "X-Robots-Tag header" if "noindex" in x_robots else "meta robots tag"
-            noindex_pages.append((u, src))
+            if not is_utility_path(u):
+                noindex_pages.append((u, src))
+
+    # Evidence must describe pages actually retrieved, and the sample handed to
+    # the downstream skills must match what was verified here. If the budget cut
+    # the walk short, a claim over the intended sample would overstate coverage.
+    if fetched_ok:
+        sample_n = fetched_ok
+        urls = urls[:fetched_ok]
 
     if non_200:
         rate = len(non_200) / sample_n if sample_n else 0
@@ -542,49 +673,147 @@ def scope_from_rate(rate: float) -> str:
     return "sampled"
 
 
-def collect_urls(origin, sitemap_urls, home_html, max_pages, timeout):
+def collect_urls(origin, sitemap_urls, home_html, max_pages, timeout, robots_group=None):
     """Stratified sample: sitemap first, then homepage links.
 
     Stratification matters -- 25 near-identical product URLs would make every
     finding look sitewide when it is really one template.
-    """
-    found = []
-    for sm in sitemap_urls[:2]:
-        s, _h, body, _e = fetch(sm, BROWSER_UA, timeout, retries=0)
-        if s == 200:
-            found += re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", body, re.I)
-        if len(found) >= max_pages * 4:
-            break
 
-    if len(found) < max_pages:
-        for href in re.findall(r'href=["\']([^"\'#]+)["\']', home_html or ""):
-            absolute = parse.urljoin(origin + "/", href)
-            if absolute.startswith(origin):
+    `robots_group` is the robots.txt group that applies to this auditor. Every
+    candidate is filtered through it before it can enter the sample.
+    """
+    target_host = parse.urlsplit(origin).hostname or ""
+
+    def robots_permits(u: str) -> bool:
+        """Honour the site's own crawl rules when choosing what to fetch.
+
+        This is a guardrail, not a quality filter. Homepage link scanning picks
+        up action endpoints -- Hacker News links /hide?id=... from every story
+        row, and its robots.txt disallows exactly that -- so without this check
+        the auditor issues requests the site has asked it not to make.
+        """
+        if robots_group is None:
+            return True
+        parts = parse.urlsplit(u)
+        path_q = parts.path or "/"
+        if parts.query:
+            path_q += "?" + parts.query
+        allowed, _rule = path_allowed(robots_group, path_q)
+        return allowed
+
+    def in_scope(u: str) -> bool:
+        # Compare hostnames, not origin prefixes. A sitemap that lists http://
+        # URLs for an https:// site, or bare-domain URLs for a www. site, is
+        # still describing the same site; a prefix match would discard all of
+        # them and leave the sample at one page. Cross-domain entries are still
+        # rejected -- bbc.com's sitemap lists bbc.co.uk URLs, and auditing those
+        # would answer a question nobody asked.
+        host = parse.urlsplit(u).hostname or ""
+        return host.removeprefix("www.") == target_host.removeprefix("www.")
+
+    # Homepage href extraction sees <link rel=stylesheet>, <a href="...pdf"> and
+    # image links as well as page links. An asset URL in the sample is not a page:
+    # every downstream skill then reports it as a page with no heading, no
+    # structured data and no citable content, which is three false findings per
+    # stylesheet.
+    NON_PAGE_SUFFIXES = (
+        ".css", ".js", ".mjs", ".json", ".xml", ".rss", ".atom", ".txt", ".md",
+        ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif", ".ico", ".bmp",
+        ".pdf", ".zip", ".gz", ".tar", ".rar", ".7z", ".dmg", ".exe",
+        ".mp4", ".webm", ".mp3", ".wav", ".ogg", ".mov", ".avi",
+        ".woff", ".woff2", ".ttf", ".otf", ".eot", ".epub", ".mobi",
+        ".csv", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    )
+
+    # The homepage href scan reads raw HTML, which on a JS-heavy site includes
+    # inline scripts building URLs from template literals. Those fragments look
+    # like hrefs and yield URLs such as "/`/products/${item.handle}`" that 404
+    # on every site, turning a build-time detail into a reported defect.
+    TEMPLATE_CHARS = set("${}`()[]\\\"'<>")
+
+    def is_page(u: str) -> bool:
+        path = parse.urlsplit(u).path
+        if TEMPLATE_CHARS & set(path):
+            return False
+        return not path.lower().endswith(NON_PAGE_SUFFIXES)
+
+    def dedupe(candidates):
+        seen, unique = set(), []
+        for u in candidates:
+            u = u.split("#")[0]
+            # "https://site.com" and "https://site.com/" are the same page; left
+            # unnormalised they both enter the sample and the homepage gets
+            # counted twice, inflating any defect it happens to have.
+            parts = parse.urlsplit(u)
+            if not parts.path:
+                u = parse.urlunsplit(parts._replace(path="/"))
+            if in_scope(u) and is_page(u) and robots_permits(u) and u not in seen:
+                seen.add(u)
+                unique.append(u)
+        return unique
+
+    found = []
+    queue = list(sitemap_urls[:4])
+    seen_sitemaps = set()
+    MAX_SITEMAPS = 4
+
+    # One level of sitemap-index following. Large sites almost always publish an
+    # index of sitemaps rather than a flat urlset, and its <loc> entries are
+    # themselves .xml -- without this the sample would come back empty.
+    #
+    # Read several sitemaps even once the first has yielded enough URLs. A single
+    # sitemap is usually one section: bbc.com's first is /afrique, and stopping
+    # there produced 25 URLs that were all the same template, so every finding
+    # would have looked sitewide when it described one corner of the site.
+    while queue and len(seen_sitemaps) < MAX_SITEMAPS and not out_of_time():
+        sm = queue.pop(0)
+        if sm in seen_sitemaps:
+            continue
+        seen_sitemaps.add(sm)
+        s, _h, body, _e = fetch(sm, BROWSER_UA, timeout, retries=0)
+        if s != 200:
+            continue
+        locs = re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", body, re.I)
+        is_index = re.search(r"<sitemapindex", body, re.I) is not None
+        for loc in locs:
+            # <loc> is specified as absolute, but relative paths occur in the
+            # wild; resolving against the origin keeps those sites samplable.
+            absolute = parse.urljoin(sm, loc)
+            if is_index:
+                queue.append(absolute)
+            else:
                 found.append(absolute)
 
-    # Deduplicate while preserving order, then spread across path depths so the
-    # sample covers templates rather than one section.
-    seen, unique = set(), []
-    for u in found:
-        u = u.split("#")[0]
-        if u.startswith(origin) and u not in seen and not u.endswith(".xml"):
-            seen.add(u)
-            unique.append(u)
+    unique = dedupe(found)
 
-    by_depth = {}
+    # Fall back on homepage links only once the sitemap yield is known to be
+    # short *after* filtering. Counting raw <loc> entries instead would call a
+    # sitemap sufficient when every URL in it pointed somewhere out of scope.
+    # Homepage links also reach the sections a site chose to promote, which a
+    # sitemap ordered alphabetically by language never will.
+    links = [parse.urljoin(origin + "/", href)
+             for href in re.findall(r'href=["\']([^"\'#]+)["\']', home_html or "")]
+    unique = dedupe(links + found) if len(unique) < max_pages else dedupe(found + links)
+
+    # Stratify by first path segment, then by depth within it. Depth alone is a
+    # poor proxy for section -- 25 URLs under /audio/ share a depth and a
+    # template, and a template-level defect read from them would be reported as
+    # sitewide.
+    by_section = {}
     for u in unique:
-        by_depth.setdefault(parse.urlsplit(u).path.count("/"), []).append(u)
+        path = parse.urlsplit(u).path
+        section = path.strip("/").split("/")[0] if path.strip("/") else ""
+        by_section.setdefault(section, []).append(u)
+    for group in by_section.values():
+        group.sort(key=lambda u: parse.urlsplit(u).path.count("/"))
 
-    sample, i = [origin + "/"], 0
-    while len(sample) < max_pages and any(by_depth.values()):
-        for depth in sorted(by_depth):
-            if by_depth[depth] and len(sample) < max_pages:
-                candidate = by_depth[depth].pop(0)
+    sample = [origin + "/"]
+    while len(sample) < max_pages and any(by_section.values()):
+        for section in sorted(by_section):
+            if by_section[section] and len(sample) < max_pages:
+                candidate = by_section[section].pop(0)
                 if candidate not in sample:
                     sample.append(candidate)
-        i += 1
-        if i > max_pages * 2:
-            break
     return sample[:max_pages]
 
 
@@ -613,8 +842,11 @@ def main():
     p.add_argument("--max-pages", type=int, default=25)
     p.add_argument("--timeout", type=int, default=10)
     p.add_argument("--out", default="crawl-access.json", help="Output file path")
+    p.add_argument("--budget", type=float, default=90.0,
+                   help="Wall-clock seconds for fetching. Five skills share the 5-minute ceiling.")
     args = p.parse_args()
 
+    set_deadline(args.budget)
     url = args.url if "://" in args.url else "https://" + args.url
     result = run_checks(url, args.site_type, args.max_pages, args.timeout)
     text = json.dumps(result, indent=2)

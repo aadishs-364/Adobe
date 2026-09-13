@@ -23,6 +23,7 @@ import argparse
 import json
 import re
 import sys
+import time
 from datetime import datetime, timezone
 from urllib import parse, request
 
@@ -30,6 +31,31 @@ from urllib import parse, request
 # --------------------------------------------------------------------------
 # Fact extraction helpers
 # --------------------------------------------------------------------------
+
+# URL shapes that stores use for a single item's detail page.
+PRODUCT_URL_RE = re.compile(r'/(?:products?|item|dp|sku|p)/[^/]+', re.IGNORECASE)
+
+_HEAD_TAG_RE = re.compile(r'<(?:meta|link)\b[^>]*>', re.IGNORECASE)
+_ATTR_RE = re.compile(r'([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
+
+
+def tag_value(html: str, key_attr: str, key_value: str, want: str = 'content') -> str | None:
+    """Read `want` off the first meta/link tag whose key_attr equals key_value.
+
+    Isolates the tag first, then reads its attributes. Matching the key and the
+    value in a single pattern requires allowing both attribute orders, and that
+    alternation combined with a lazy value group backtracks catastrophically on
+    real pages -- one large homepage took over nine minutes. This is linear, and
+    it handles arbitrary attribute order for free.
+    """
+    for tag in _HEAD_TAG_RE.findall(html):
+        attrs = {}
+        for name, dq, sq in _ATTR_RE.findall(tag):
+            attrs[name.lower()] = dq if dq else sq
+        if attrs.get(key_attr, '').lower() == key_value and want in attrs:
+            return attrs[want]
+    return None
+
 
 def extract_primary_heading(html: str) -> str | None:
     """Extract the primary heading: first h1 or og:title meta tag."""
@@ -42,12 +68,10 @@ def extract_primary_heading(html: str) -> str | None:
             return text
     
     # Try og:title
-    og_match = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\'](.*?)["\']', html, re.IGNORECASE)
-    if not og_match:
-        og_match = re.search(r'<meta[^>]+content=["\'](.*?)["\'][^>]+property=["\']og:title["\']', html, re.IGNORECASE)
-    if og_match:
-        return og_match.group(1).strip()
-    
+    og_title = tag_value(html, 'property', 'og:title')
+    if og_title:
+        return og_title.strip()
+
     return None
 
 
@@ -233,8 +257,49 @@ def has_extractable_answer(html: str, site_type: str) -> bool:
 # Fetch helpers
 # --------------------------------------------------------------------------
 
+# Wall-clock budget. urlopen's timeout is per-socket, so a slow site with a
+# large sample can overrun the marketplace's 5-minute ceiling even though no
+# single request misbehaved. When the deadline passes we stop fetching and
+# report over the pages actually retrieved -- degraded coverage, honestly
+# counted, rather than a run that blows the budget.
+_DEADLINE = None
+_CACHE: dict = {}
+
+
+def set_deadline(seconds: float) -> None:
+    global _DEADLINE
+    _DEADLINE = time.monotonic() + seconds
+
+
+def out_of_time() -> bool:
+    return _DEADLINE is not None and time.monotonic() >= _DEADLINE
+
+
+def clamp_timeout(timeout: int) -> float:
+    """Shrink the socket timeout so one request cannot outlive the budget.
+
+    Checking the deadline only at the top of the loop is not enough: a request
+    started one second before the deadline still gets the full socket timeout,
+    so the run overshoots by however long the slowest page takes to hang up.
+    """
+    if _DEADLINE is None:
+        return timeout
+    return max(2.0, min(float(timeout), _DEADLINE - time.monotonic()))
+
+
 def fetch_raw_html(url: str, timeout: int) -> tuple[str | None, str | None]:
-    """Fetch raw HTML via urllib. Returns (html, error)."""
+    """Fetch raw HTML via urllib. Returns (html, error). Memoized."""
+    if url in _CACHE:
+        return _CACHE[url]
+    if out_of_time():
+        return None, "budget exhausted before fetch"
+    timeout = clamp_timeout(timeout)
+    result = _fetch_raw_html_uncached(url, timeout)
+    _CACHE[url] = result
+    return result
+
+
+def _fetch_raw_html_uncached(url: str, timeout: int) -> tuple[str | None, str | None]:
     try:
         req = request.Request(url, headers={
             'User-Agent': 'Mozilla/5.0 (compatible; brand-ai-readiness-audit/1.0; +https://example.com/audit)'
@@ -332,11 +397,15 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int) ->
     image_locked_count = 0
     no_answer_count = 0
     
+    fetched_ok = 0
     for url in sample_urls:
+        if out_of_time():
+            break
         # Fetch raw HTML
         raw_html, raw_err = fetch_raw_html(url, timeout)
         if raw_err:
             continue
+        fetched_ok += 1
         
         # Extract facts from raw HTML
         raw_facts['heading'].append(extract_primary_heading(raw_html))
@@ -361,6 +430,30 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int) ->
         # RE-07: Check for extractable answer
         if not has_extractable_answer(raw_html, site_type):
             no_answer_count += 1
+    # Evidence must describe pages actually retrieved. If the budget cut the
+    # walk short, a claim over the intended sample would overstate coverage.
+    if fetched_ok:
+        pages_sampled = fetched_ok
+        sample_urls = sample_urls[:fetched_ok]
+
+    # Nothing was retrieved, so nothing was observed. Continuing would emit
+    # "absent across the sample" for every check, which reports an unreachable
+    # site as a site with defects -- the worst false positive this tool can
+    # produce, because it is indistinguishable from a real audit.
+    if fetched_ok == 0:
+        return {
+            'checks': [{
+                'check_id': 'RE-00',
+                'title': 'Pages retrievable for analysis',
+                'status': 'inconclusive',
+                'evidence': f'None of the {len(sample_urls)} URL(s) in the sample could be fetched '
+                            '(DNS failure, timeout, or the edge refused the request). No check in '
+                            'this skill could be evaluated.',
+            }],
+            'pages_sampled': 0,
+            'degraded': True,
+            'degraded_reason': 'no page in the shared sample could be retrieved',
+        }
     
     # RE-01: Primary heading in raw HTML
     missing_heading = sum(1 for h in raw_facts['heading'] if h is None)
@@ -491,11 +584,17 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int) ->
         })
     
     # RE-03: Price in raw HTML (ecommerce only)
-    if site_type == 'ecommerce':
-        missing_price = sum(1 for p in raw_facts['price'] if p is None)
-        missing_price_with_js = sum(1 for i, p in enumerate(raw_facts['price']) 
-                                    if p is None and i < len(js_signals) and 
+    # Restricted to pages whose URL is a product detail page. Counting price as
+    # "missing" on the homepage, the shipping policy and the careers page turns
+    # a store's normal structure into a 24/25 defect rate.
+    product_idx = [i for i, u in enumerate(sample_urls)
+                   if PRODUCT_URL_RE.search(parse.urlsplit(u).path)]
+    if site_type == 'ecommerce' and product_idx:
+        missing_price = sum(1 for i in product_idx if raw_facts['price'][i] is None)
+        missing_price_with_js = sum(1 for i in product_idx
+                                    if raw_facts['price'][i] is None and i < len(js_signals) and
                                     js_signals[i]['framework_detected'] and js_signals[i]['body_is_mostly_empty'])
+        pages_checked = len(product_idx)
         
         if missing_price == 0:
             checks.append({
@@ -504,17 +603,17 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int) ->
                 'status': 'pass',
                 'evidence': f'Price present in raw HTML where expected ({pages_sampled} pages sampled).'
             })
-        elif missing_price_with_js > pages_sampled * 0.5:
+        elif missing_price_with_js > pages_checked * 0.5:
             checks.append({
                 'check_id': 'RE-03',
                 'title': 'Price in raw HTML',
                 'status': 'fail',
-                'evidence': f'Price absent from raw HTML on {missing_price}/{pages_sampled} pages; JS signals suggest dynamic price injection.',
+                'evidence': f'Price absent from raw HTML on {missing_price}/{pages_checked} product pages; JS signals suggest dynamic price injection.',
                 'severity_input': {
                     'impact': 'distorts',
                     'scope': 'section',
                     'affected_count': missing_price,
-                    'sample_size': pages_sampled
+                    'sample_size': pages_checked
                 },
                 'suggested_action': {
                     'summary': 'Include price in server-rendered HTML.',
@@ -527,12 +626,12 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int) ->
                 'check_id': 'RE-03',
                 'title': 'Price in raw HTML',
                 'status': 'fail',
-                'evidence': f'Price absent from raw HTML on {missing_price}/{pages_sampled} pages.',
+                'evidence': f'Price absent from raw HTML on {missing_price}/{pages_checked} product pages.',
                 'severity_input': {
                     'impact': 'distorts',
                     'scope': 'sampled',
                     'affected_count': missing_price,
-                    'sample_size': pages_sampled
+                    'sample_size': pages_checked
                 },
                 'suggested_action': {
                     'summary': 'Include price in server-rendered HTML.',
@@ -549,11 +648,12 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int) ->
         })
     
     # RE-04: Availability in raw HTML (ecommerce only)
-    if site_type == 'ecommerce':
-        missing_avail = sum(1 for a in raw_facts['availability'] if a is None)
-        missing_avail_with_js = sum(1 for i, a in enumerate(raw_facts['availability']) 
-                                    if a is None and i < len(js_signals) and 
+    if site_type == 'ecommerce' and product_idx:
+        missing_avail = sum(1 for i in product_idx if raw_facts['availability'][i] is None)
+        missing_avail_with_js = sum(1 for i in product_idx
+                                    if raw_facts['availability'][i] is None and i < len(js_signals) and
                                     js_signals[i]['framework_detected'] and js_signals[i]['body_is_mostly_empty'])
+        pages_checked = len(product_idx)
         
         if missing_avail == 0:
             checks.append({
@@ -562,17 +662,17 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int) ->
                 'status': 'pass',
                 'evidence': f'Availability status present in raw HTML where expected ({pages_sampled} pages sampled).'
             })
-        elif missing_avail_with_js > pages_sampled * 0.5:
+        elif missing_avail_with_js > pages_checked * 0.5:
             checks.append({
                 'check_id': 'RE-04',
                 'title': 'Availability in raw HTML',
                 'status': 'fail',
-                'evidence': f'Stock availability absent from raw HTML on {missing_avail}/{pages_sampled} pages; JS signals suggest dynamic availability injection.',
+                'evidence': f'Stock availability absent from raw HTML on {missing_avail}/{pages_checked} product pages; JS signals suggest dynamic availability injection.',
                 'severity_input': {
                     'impact': 'distorts',
                     'scope': 'section',
                     'affected_count': missing_avail,
-                    'sample_size': pages_sampled
+                    'sample_size': pages_checked
                 },
                 'suggested_action': {
                     'summary': 'Include availability status in server-rendered HTML.',
@@ -585,12 +685,12 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int) ->
                 'check_id': 'RE-04',
                 'title': 'Availability in raw HTML',
                 'status': 'fail',
-                'evidence': f'Stock availability absent from raw HTML on {missing_avail}/{pages_sampled} pages.',
+                'evidence': f'Stock availability absent from raw HTML on {missing_avail}/{pages_checked} product pages.',
                 'severity_input': {
                     'impact': 'distorts',
                     'scope': 'sampled',
                     'affected_count': missing_avail,
-                    'sample_size': pages_sampled
+                    'sample_size': pages_checked
                 },
                 'suggested_action': {
                     'summary': 'Include availability status in server-rendered HTML.',
@@ -724,7 +824,11 @@ def main():
     parser.add_argument('--max-pages', type=int, default=25, help='Maximum pages to sample')
     parser.add_argument('--timeout', type=int, default=10, help='Request timeout in seconds')
     parser.add_argument('--urls-file', help='crawl-access-audit JSON holding the shared page sample')
+    parser.add_argument('--budget', type=float, default=60.0,
+                        help='Wall-clock seconds for fetching. Five skills share the 5-minute ceiling.')
     args = parser.parse_args()
+
+    set_deadline(args.budget)
 
     started_at = datetime.now(timezone.utc)
 

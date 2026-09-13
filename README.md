@@ -4,6 +4,47 @@ An Agent Skill Marketplace that audits any website for the problems keeping a br
 
 **Recommend-only.** Nothing here modifies a live site. Every skill is read-only, issues GET requests only, respects `robots.txt`, and never touches authenticated areas or submits forms.
 
+## Why six skills
+
+Discovery is a funnel, not a switch:
+
+```
+exists → discovered → accessible → readable → understood → trusted → selected → in the answer
+                                                                                      ↓
+                                                                            visitor clicks through
+                                                                                      ↓
+                                                                          oriented → engaged → acts
+```
+
+A break at any stage makes every later stage irrelevant. The decomposition follows the funnel, one skill per stage, because that is where the seams genuinely are — not because five sounded better than one.
+
+| Skill | Stage | Question |
+|---|---|---|
+| `audit-orchestrator` **(entrypoint)** | — | Composes everything into one prioritized report |
+| `crawl-access-audit` | accessible | Can an AI crawler get in? |
+| `render-extractability-audit` | readable | Can a machine read the facts once in? |
+| `structured-data-entity-audit` | understood | Does it know what the facts mean and whose they are? |
+| `freshness-corroboration-audit` | trusted | Will it prefer these facts to older ones? |
+| `engagement-audit` | post-click | Does the arriving visitor orient and stay? |
+
+The practical consequence: findings are ordered by funnel stage before severity. A missing `Product` schema is worth nothing while the CDN is returning 403 to every crawler, and the report says so rather than presenting five equal criticals.
+
+## How the entrypoint composes
+
+Each sub-skill emits one contract — `schemas/check-output.schema.json` — reporting `status`, a literal `evidence` string, and `impact` + `scope`. None assigns its own severity.
+
+The orchestrator then:
+
+1. Classifies the site type **first**, and passes it down so each skill suppresses checks that do not apply. This is the main defence against false positives.
+2. Builds **one shared page sample**, stratified across templates, and reuses it everywhere. Re-crawling per skill would blow the runtime budget and hit the site harder than necessary.
+3. Derives severity from the single matrix in `skills/audit-orchestrator/references/severity-rules.md`, so two skills reporting comparable damage always produce comparable severity.
+4. Dedupes findings sharing a root cause, folding consequences into the cause.
+5. Orders by funnel stage, then severity.
+6. Adds proactive recommendations from `references/proactive-recommendations.md`.
+7. Emits JSON against `schemas/audit-report.schema.json` plus a short Markdown summary.
+
+Sub-skills know nothing about each other. Adding a seventh means writing one folder and one manifest line.
+
 ## Installation
 
 No dependencies. Python 3.9+ standard library only — there is nothing to `pip install`.
@@ -214,47 +255,6 @@ echo "  - audit-report.json (structured data)"
 echo "  - audit-report.md (human-readable)"
 ```
 
-## Why six skills
-
-Discovery is a funnel, not a switch:
-
-```
-exists → discovered → accessible → readable → understood → trusted → selected → in the answer
-                                                                                      ↓
-                                                                            visitor clicks through
-                                                                                      ↓
-                                                                          oriented → engaged → acts
-```
-
-A break at any stage makes every later stage irrelevant. The decomposition follows the funnel, one skill per stage, because that is where the seams genuinely are — not because five sounded better than one.
-
-| Skill | Stage | Question |
-|---|---|---|
-| `audit-orchestrator` **(entrypoint)** | — | Composes everything into one prioritized report |
-| `crawl-access-audit` | accessible | Can an AI crawler get in? |
-| `render-extractability-audit` | readable | Can a machine read the facts once in? |
-| `structured-data-entity-audit` | understood | Does it know what the facts mean and whose they are? |
-| `freshness-corroboration-audit` | trusted | Will it prefer these facts to older ones? |
-| `engagement-audit` | post-click | Does the arriving visitor orient and stay? |
-
-The practical consequence: findings are ordered by funnel stage before severity. A missing `Product` schema is worth nothing while the CDN is returning 403 to every crawler, and the report says so rather than presenting five equal criticals.
-
-## How the entrypoint composes
-
-Each sub-skill emits one contract — `schemas/check-output.schema.json` — reporting `status`, a literal `evidence` string, and `impact` + `scope`. None assigns its own severity.
-
-The orchestrator then:
-
-1. Classifies the site type **first**, and passes it down so each skill suppresses checks that do not apply. This is the main defence against false positives.
-2. Builds **one shared page sample**, stratified across templates, and reuses it everywhere. Re-crawling per skill would blow the runtime budget and hit the site harder than necessary.
-3. Derives severity from the single matrix in `skills/audit-orchestrator/references/severity-rules.md`, so two skills reporting comparable damage always produce comparable severity.
-4. Dedupes findings sharing a root cause, folding consequences into the cause.
-5. Orders by funnel stage, then severity.
-6. Adds proactive recommendations from `references/proactive-recommendations.md`.
-7. Emits JSON against `schemas/audit-report.schema.json` plus a short Markdown summary.
-
-Sub-skills know nothing about each other. Adding a seventh means writing one folder and one manifest line.
-
 ## Design principles
 
 **Scripts measure, SKILL.md interprets.** All fetching and parsing happens in deterministic scripts that emit JSON. Instructions turn measurements into findings. Evidence is always a literal observation — a status code, a robots.txt line number, a count over a stated sample — never an impression.
@@ -273,7 +273,6 @@ brand-ai-readiness-audit/
   README.md                     This file
   validate_marketplace.py       Spec compliance checker
   run_audit.py                  Local multi-site test runner
-  severity-rules.md             Severity matrix (mirrored under the orchestrator)
 
   schemas/
     check-output.schema.json    Contract all sub-skills emit

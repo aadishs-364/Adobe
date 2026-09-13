@@ -20,12 +20,55 @@ import argparse
 import json
 import re
 import sys
+import time
 from datetime import datetime, timezone
 from urllib import parse, request
 
 
+# Wall-clock budget. urlopen's timeout is per-socket, so a slow site with a
+# large sample can overrun the marketplace's 5-minute ceiling even though no
+# single request misbehaved. When the deadline passes we stop fetching and
+# report over the pages actually retrieved -- degraded coverage, honestly
+# counted, rather than a run that blows the budget.
+_DEADLINE = None
+_CACHE: dict = {}
+
+
+def set_deadline(seconds: float) -> None:
+    global _DEADLINE
+    _DEADLINE = time.monotonic() + seconds
+
+
+def out_of_time() -> bool:
+    return _DEADLINE is not None and time.monotonic() >= _DEADLINE
+
+
+def clamp_timeout(timeout: int) -> float:
+    """Shrink the socket timeout so one request cannot outlive the budget.
+
+    Checking the deadline only at the top of the loop is not enough: a request
+    started one second before the deadline still gets the full socket timeout,
+    so the run overshoots by however long the slowest page takes to hang up.
+    """
+    if _DEADLINE is None:
+        return timeout
+    return max(2.0, min(float(timeout), _DEADLINE - time.monotonic()))
+
+
 def fetch_html(url: str, timeout: int, follow_redirects: bool = True) -> tuple[str | None, dict | None, str | None, str | None]:
-    """Fetch HTML. Returns (html, headers, final_url, error)."""
+    """Fetch HTML. Returns (html, headers, final_url, error). Memoized."""
+    key = (url, follow_redirects)
+    if key in _CACHE:
+        return _CACHE[key]
+    if out_of_time():
+        return None, None, None, "budget exhausted before fetch"
+    timeout = clamp_timeout(timeout)
+    result = _fetch_html_uncached(url, timeout, follow_redirects)
+    _CACHE[key] = result
+    return result
+
+
+def _fetch_html_uncached(url: str, timeout: int, follow_redirects: bool = True) -> tuple[str | None, dict | None, str | None, str | None]:
     try:
         req = request.Request(url, headers={
             'User-Agent': 'Mozilla/5.0 (compatible; brand-ai-readiness-audit/1.0; +https://example.com/audit)'
@@ -38,31 +81,41 @@ def fetch_html(url: str, timeout: int, follow_redirects: bool = True) -> tuple[s
         return None, None, None, f"{type(e).__name__}: {e}"
 
 
+_HEAD_TAG_RE = re.compile(r'<(?:meta|link)\b[^>]*>', re.IGNORECASE)
+_ATTR_RE = re.compile(r'([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
+
+
+def tag_value(html: str, key_attr: str, key_value: str, want: str = 'content') -> str | None:
+    """Read `want` off the first meta/link tag whose key_attr equals key_value.
+
+    Isolates the tag first, then reads its attributes. Matching the key and the
+    value in a single pattern requires allowing both attribute orders, and that
+    alternation combined with a lazy value group backtracks catastrophically on
+    real pages -- one large homepage took over nine minutes. This is linear, and
+    it handles arbitrary attribute order for free.
+    """
+    for tag in _HEAD_TAG_RE.findall(html):
+        attrs = {}
+        for name, dq, sq in _ATTR_RE.findall(tag):
+            attrs[name.lower()] = dq if dq else sq
+        if attrs.get(key_attr, '').lower() == key_value and want in attrs:
+            return attrs[want]
+    return None
+
+
 def check_canonical(html: str, url: str) -> tuple[bool, str | None]:
     """Check if page has canonical URL set. Returns (has_canonical, canonical_url)."""
-    # Look for link rel="canonical"
-    canonical_match = re.search(r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\'](.*?)["\']', html, re.IGNORECASE)
-    if not canonical_match:
-        canonical_match = re.search(r'<link[^>]+href=["\'](.*?)["\'][^>]+rel=["\']canonical["\']', html, re.IGNORECASE)
-    
-    if canonical_match:
-        return True, canonical_match.group(1)
-    
+    canonical = tag_value(html, 'rel', 'canonical', 'href')
+    if canonical:
+        return True, canonical
     return False, None
 
 
 def check_indexable(html: str) -> bool:
     """Check if page is indexable (no noindex)."""
-    # Look for meta robots noindex
-    robots_match = re.search(r'<meta[^>]+name=["\']robots["\'][^>]+content=["\'](.*?)["\']', html, re.IGNORECASE)
-    if not robots_match:
-        robots_match = re.search(r'<meta[^>]+content=["\'](.*?)["\'][^>]+name=["\']robots["\']', html, re.IGNORECASE)
-    
-    if robots_match:
-        content = robots_match.group(1).lower()
-        if 'noindex' in content:
-            return False
-    
+    content = tag_value(html, 'name', 'robots')
+    if content and 'noindex' in content.lower():
+        return False
     return True
 
 
@@ -165,9 +218,20 @@ def find_search_input(html: str) -> bool:
         return True
     
     # Look for common search input patterns
-    if re.search(r'<input[^>]+(?:name|id)=["\'](?:search|query|q)["\']', html, re.IGNORECASE):
+    if re.search(r'<input[^>]+(?:name|id)=["\'](?:search|query|q|s)["\']', html, re.IGNORECASE):
         return True
-    
+
+    # A form that submits to a search endpoint is a search box regardless of
+    # how its input is named.
+    if re.search(r'<form[^>]+action=["\'][^"\']*/(?:search|find)\b', html, re.IGNORECASE):
+        return True
+
+    # Many sites ship the search box behind a button that opens a modal, so the
+    # input is not in the initial HTML. The trigger still is, and it is labelled
+    # for screen readers -- which is the same signal a person uses to find it.
+    if re.search(r'(?:aria-label|placeholder|title)=["\'][^"\']*\bsearch\b', html, re.IGNORECASE):
+        return True
+
     return False
 
 
@@ -209,15 +273,41 @@ def check_related_content(html: str) -> bool:
 
 
 def check_semantic_hooks(html: str) -> bool:
-    """Check for stable semantic hooks (data attributes, itemscope)."""
+    """Check for stable semantic hooks (data attributes, microdata, JSON-LD)."""
     # Look for data-product-id or similar
     if re.search(r'data-(?:product|item|entity)-(?:id|sku|gtin)', html, re.IGNORECASE):
         return True
-    
+
     # Look for itemscope/itemtype
     if re.search(r'itemscope', html, re.IGNORECASE):
         return True
-    
+
+    # JSON-LD identifying the offered thing is the modern equivalent of
+    # microdata. Requiring itemscope specifically would fail sites that did the
+    # more current thing correctly.
+    if re.search(r'"@type"\s*:\s*"(?:Product|Offer|Service|SoftwareApplication)"', html, re.IGNORECASE):
+        return True
+
+    return False
+
+
+def has_transactional_surface(html: str) -> bool:
+    """True when the page offers something an agent could act on.
+
+    EN-07 asks whether an agent can operate a transaction. Marketing, legal and
+    policy pages have no transaction to operate, so their lack of product hooks
+    is not a defect -- counting them flagged 25/25 pages on stripe.com, most of
+    which were terms-of-service documents.
+    """
+    # A form or an explicit commerce action. Deliberately not matching "sign up"
+    # or "get started" as bare text: those sit in the global navigation of every
+    # SaaS site, which made a terms-of-service page count as transactional and
+    # produced the claim "25/25 pages that offer a transaction".
+    if re.search(r'<form\b', html, re.IGNORECASE):
+        return True
+    if re.search(r'add[-_ ]?to[-_ ]?(cart|bag|basket)|buy now|proceed to checkout',
+                 html, re.IGNORECASE):
+        return True
     return False
 
 
@@ -234,12 +324,16 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int, st
     no_breadcrumbs = 0
     no_related = 0
     no_semantic_hooks = 0
+    transactional_pages = 0
     client_rendered_count = 0
     
     has_search = False
     query_param_works = False
     
+    fetched_ok = 0
     for url in sample_urls:
+        if out_of_time():
+            break
         # Skip homepage for deep page checks
         parsed = parse.urlparse(url)
         parsed_start = parse.urlparse(start_url)
@@ -248,16 +342,29 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int, st
         html, headers, final_url, err = fetch_html(url, timeout)
         if err or not html:
             continue
+        fetched_ok += 1
         
         # EN-01: Deep pages independently citable
         if not is_homepage:
-            has_canonical, canonical_url = check_canonical(html, url)
-            is_indexable = check_indexable(html)
             is_self_contained = check_self_contained(html)
             redirected_to_home = final_url != url and parse.urlparse(final_url).path in ('', '/')
-            
-            if not has_canonical or not is_indexable or not is_self_contained or redirected_to_home:
-                non_citable_pages.append(url)
+
+            # A missing canonical tag is deliberately not part of this test. A
+            # page without one is still citable at its own URL -- treating its
+            # absence as a citability failure marked 22 of 25 perfectly citable
+            # pages on gutenberg.org as broken. Only noindex, a redirect to the
+            # homepage, or a page that carries no standalone content actually
+            # stop the page being quotable.
+            # noindex is deliberately not counted here. crawl-access-audit's
+            # CA-08 already reports it over the same sample, and listing the same
+            # page twice under two check IDs presents one fix as two problems.
+            reason = None
+            if redirected_to_home:
+                reason = 'redirects to the homepage'
+            elif not is_self_contained:
+                reason = 'has no standalone content of its own'
+            if reason:
+                non_citable_pages.append((url, reason))
         
         # EN-02: Answer above the fold
         if not estimate_above_fold(html):
@@ -278,10 +385,36 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int, st
         if not check_related_content(html):
             no_related += 1
         
-        # EN-07: Agent-executable surfaces (only for transactional sites)
-        if site_type in ('ecommerce', 'saas'):
+        # EN-07: Agent-executable surfaces (only for transactional sites, and
+        # only on the pages that actually carry a transaction).
+        if site_type in ('ecommerce', 'saas') and has_transactional_surface(html):
+            transactional_pages += 1
             if not check_semantic_hooks(html):
                 no_semantic_hooks += 1
+    # Evidence must describe pages actually retrieved. If the budget cut the
+    # walk short, a claim over the intended sample would overstate coverage.
+    if fetched_ok:
+        pages_sampled = fetched_ok
+        sample_urls = sample_urls[:fetched_ok]
+
+    # Nothing was retrieved, so nothing was observed. Continuing would emit
+    # "absent across the sample" for every check, which reports an unreachable
+    # site as a site with defects -- the worst false positive this tool can
+    # produce, because it is indistinguishable from a real audit.
+    if fetched_ok == 0:
+        return {
+            'checks': [{
+                'check_id': 'EN-00',
+                'title': 'Pages retrievable for analysis',
+                'status': 'inconclusive',
+                'evidence': f'None of the {len(sample_urls)} URL(s) in the sample could be fetched '
+                            '(DNS failure, timeout, or the edge refused the request). No check in '
+                            'this skill could be evaluated.',
+            }],
+            'pages_sampled': 0,
+            'degraded': True,
+            'degraded_reason': 'no page in the shared sample could be retrieved',
+        }
     
     # Test query parameter on start URL
     query_param_works = test_query_parameter(start_url, timeout)
@@ -292,10 +425,25 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int, st
             'check_id': 'EN-01',
             'title': 'Deep pages independently citable',
             'status': 'fail',
-            'evidence': f'{len(non_citable_pages)}/{pages_sampled} detail pages are non-canonical, noindexed, or redirect to homepage. Example: {non_citable_pages[0]}',
+            'evidence': f'{len(non_citable_pages)}/{pages_sampled} sampled detail pages cannot be cited on their own. '
+                        + '; '.join(f'{u} {why}' for u, why in non_citable_pages[:3]) + '.',
             'severity_input': {
-                'impact': 'blocks',
-                'scope': 'section' if len(non_citable_pages) < pages_sampled * 0.8 else 'sitewide',
+                # Only a redirect actually destroys the destination: the URL an
+                # assistant cites stops existing. A thin page is still there and
+                # still reachable, so it degrades citation quality rather than
+                # blocking it -- treating the two the same made a site of index
+                # pages, which are thin by design, read as a critical failure.
+                'impact': ('blocks'
+                           if any(why == 'redirects to the homepage' for _u, why in non_citable_pages)
+                           else 'degrades'),
+                # Proportional, not a single 80% cut. One affected page out of
+                # twenty-five was being called a 'section', which the severity
+                # matrix turns into high -- the same grade as a site where every
+                # deep page is uncitable.
+                'scope': ('sitewide' if len(non_citable_pages) >= pages_sampled * 0.8
+                          else 'section' if len(non_citable_pages) >= pages_sampled * 0.3
+                          else 'sampled' if len(non_citable_pages) > 1
+                          else 'single-page'),
                 'affected_count': len(non_citable_pages),
                 'sample_size': pages_sampled
             },
@@ -347,10 +495,15 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int, st
                 'check_id': 'EN-03',
                 'title': 'Inbound query parameters used',
                 'status': 'fail',
-                'evidence': f'?q= parameter accepted but entirely ignored (tested on {start_url}).',
+                'evidence': f'{start_url}?q=test returned the same page with no acknowledgement '
+                            'of the term, so an assistant cannot hand off what the visitor asked for.',
                 'severity_input': {
                     'impact': 'friction',
-                    'scope': 'sitewide',
+                    # Scoped to the one URL actually probed. Calling a single
+                    # observation sitewide graded this high on every site that
+                    # does not implement an opportunity almost nobody implements,
+                    # which buries the defects the site genuinely has.
+                    'scope': 'single-page',
                     'affected_count': 1,
                     'sample_size': pages_sampled
                 },
@@ -404,14 +557,23 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int, st
     
     # EN-05: On-site search present and useful
     if not has_search:
+        # How much a missing search box costs depends on how much there is to
+        # search. On a catalogue or an archive it is the primary way a visitor
+        # reaches a specific item; on a marketing site of a few dozen pages the
+        # navigation already covers it, so reporting it as high severity there
+        # would push a cosmetic gap above real extraction defects.
+        catalogue_site = site_type in ('ecommerce', 'editorial')
         checks.append({
             'check_id': 'EN-05',
             'title': 'On-site search present and useful',
             'status': 'fail',
-            'evidence': f'No search input element detected across {pages_sampled} pages.',
+            'evidence': f'No search input element detected across {pages_sampled} pages'
+                        + (f' on this {site_type} site, where visitors arrive looking for a '
+                           'specific item.' if catalogue_site
+                           else '. Navigation may be sufficient at this site size.'),
             'severity_input': {
                 'impact': 'friction',
-                'scope': 'sitewide',
+                'scope': 'sitewide' if catalogue_site else 'section',
                 'affected_count': 1,
                 'sample_size': pages_sampled
             },
@@ -458,17 +620,29 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int, st
     
     # EN-07: Agent-executable surfaces (only for transactional site types)
     if site_type in ('ecommerce', 'saas'):
-        if no_semantic_hooks > pages_sampled * 0.5:
+        if transactional_pages == 0:
+            checks.append({
+                'check_id': 'EN-07',
+                'title': 'Agent-executable surfaces',
+                'status': 'inconclusive',
+                'evidence': f'No page in the {pages_sampled}-page sample carried a form or a purchase/signup '
+                            'action, so there was no transactional surface to assess.'
+            })
+        elif no_semantic_hooks > transactional_pages * 0.5:
             checks.append({
                 'check_id': 'EN-07',
                 'title': 'Agent-executable surfaces',
                 'status': 'fail',
-                'evidence': f'No stable semantic hooks (data-product-id, itemscope) on {no_semantic_hooks}/{pages_sampled} pages.',
+                'evidence': f'{no_semantic_hooks}/{transactional_pages} pages that offer a transaction expose no '
+                            'stable identifier for it (no data-product-id/-sku, no itemscope, no Product/Offer/Service JSON-LD).',
                 'severity_input': {
-                    'impact': 'blocks',
-                    'scope': 'sitewide',
+                    # Degrades, not blocks: an agent can still read the page and
+                    # hand the user a link. Missing hooks make automation
+                    # unreliable, they do not make the brand uncitable.
+                    'impact': 'degrades',
+                    'scope': 'section' if no_semantic_hooks < transactional_pages else 'sitewide',
                     'affected_count': no_semantic_hooks,
-                    'sample_size': pages_sampled
+                    'sample_size': transactional_pages
                 },
                 'suggested_action': {
                     'summary': 'Add stable semantic hooks (data-* attributes), structured feeds (sitemap, JSON feed), and guest checkout paths.',
@@ -481,7 +655,8 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int, st
                 'check_id': 'EN-07',
                 'title': 'Agent-executable surfaces',
                 'status': 'pass',
-                'evidence': f'Semantic hooks present on most pages ({pages_sampled} pages sampled).'
+                'evidence': f'Semantic hooks present on {transactional_pages - no_semantic_hooks}/{transactional_pages} '
+                            f'pages that offer a transaction ({pages_sampled} pages sampled).'
             })
     else:
         checks.append({
@@ -526,7 +701,11 @@ def main():
     parser.add_argument('--max-pages', type=int, default=25, help='Maximum pages to sample')
     parser.add_argument('--timeout', type=int, default=10, help='Request timeout in seconds')
     parser.add_argument('--urls-file', help='crawl-access-audit JSON holding the shared page sample')
+    parser.add_argument('--budget', type=float, default=60.0,
+                        help='Wall-clock seconds for fetching. Five skills share the 5-minute ceiling.')
     args = parser.parse_args()
+
+    set_deadline(args.budget)
 
     started_at = datetime.now(timezone.utc)
 
@@ -546,7 +725,9 @@ def main():
         'run': {
             'started_at': started_at.isoformat(),
             'finished_at': finished_at.isoformat(),
-            'pages_sampled': result['pages_sampled']
+            'pages_sampled': result['pages_sampled'],
+            'degraded': result.get('degraded', False),
+            **({'degraded_reason': result['degraded_reason']} if result.get('degraded_reason') else {})
         },
         'checks': result['checks']
     }
