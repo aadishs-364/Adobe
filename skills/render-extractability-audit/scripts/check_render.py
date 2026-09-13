@@ -210,17 +210,44 @@ def extract_specifications(html: str) -> bool:
     return has_table or has_dl
 
 
-def extract_navigation_links(html: str) -> int:
-    """Count internal navigation links (anchors with href)."""
-    # Find all anchor tags with href
-    links = re.findall(r'<a[^>]+href=["\']([^"\']+)["\']', html, re.IGNORECASE)
-    
-    # Count internal links (relative or same domain)
+# Anchor hrefs, quoted with " or ' or not quoted at all. HTML5 permits an
+# unquoted attribute value and size-conscious sites use it: danluu.com ships
+# `<a href=#pt>` throughout, so a quotes-only pattern found 0 of its 209 links
+# and reported a plain-HTML page as navigation that is "script-driven without
+# href attributes" -- a critical finding, on one of the simplest sites on the web.
+HREF_RE = re.compile(
+    r'''<a[^>]+?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s">]+))''',
+    re.IGNORECASE)
+
+
+def extract_navigation_links(html: str, page_url: str = '') -> int:
+    """Count internal navigation links (anchors pointing back into this site).
+
+    `page_url` supplies the host to compare against. Without it, only relative
+    hrefs count as internal, which misreads any site that writes its own links
+    as absolute URLs -- a widespread CMS convention. lemonde.fr does this for
+    every article link: 273 hrefs on the homepage, all of them
+    'https://www.lemonde.fr/...', scored as zero internal links and produced a
+    critical "navigation is script-driven without href attributes" on a page
+    whose navigation is plain HTML anchors.
+    """
+    links = [m.group(1) or m.group(2) or m.group(3) for m in HREF_RE.finditer(html)]
+    host = (parse.urlsplit(page_url).hostname or '').lower()
+    # Compare on the registrable domain: a site's own sections routinely live on
+    # subdomains, and www vs apex is not a change of site.
+    own_domain = '.'.join(host.split('.')[-2:]) if host else ''
+
     internal = 0
     for link in links:
-        if link.startswith('/') or link.startswith('#') or not link.startswith(('http://', 'https://', 'mailto:', 'tel:')):
+        if link.startswith(('mailto:', 'tel:', 'javascript:')):
+            continue
+        if not link.startswith(('http://', 'https://')):
+            internal += 1  # relative, fragment, or protocol-relative-to-path
+            continue
+        link_host = (parse.urlsplit(link).hostname or '').lower()
+        if own_domain and (link_host == own_domain or link_host.endswith('.' + own_domain)):
             internal += 1
-    
+
     return internal
 
 
@@ -235,27 +262,72 @@ def has_extractable_answer(html: str, site_type: str) -> bool:
     # Split into sentences
     sentences = re.split(r'[.!?]+', clean)
     
-    # Look for substantial sentences (at least 10 words)
+    # A substantial declarative sentence is the type-independent bar: if a page
+    # contains one, an assistant has something it can quote. The previous
+    # version only ever returned True for four named site types, so every page
+    # of every site classified 'unknown' or 'local-business' failed by
+    # construction -- no markup could have satisfied it. That fired RE-07 on 11
+    # of 20 sites on a broad panel, all of them the unrecognised ones.
     for sentence in sentences:
         words = sentence.strip().split()
-        if len(words) >= 10:
-            # Check if sentence contains key fact indicators based on site type
-            sentence_lower = sentence.lower()
-            if site_type == 'ecommerce':
-                # Look for product description sentences
-                if any(word in sentence_lower for word in ['product', 'features', 'includes', 'specifications']):
-                    return True
-            elif site_type in ('editorial', 'saas', 'brochure'):
-                # Look for declarative sentences about the brand/service
-                if len(words) >= 15:  # Substantial sentence
-                    return True
-    
+        if len(words) >= 15:
+            return True
+        # Product copy is written in fragments and spec lines rather than prose,
+        # so a store gets a lower bar when the sentence is recognisably about
+        # the item. Keyword matching is English-only, which is why it widens the
+        # test rather than being the only way to pass it.
+        if len(words) >= 10 and site_type == 'ecommerce':
+            if any(w in sentence.lower() for w in
+                   ('product', 'features', 'includes', 'specifications')):
+                return True
+
     return False
 
 
 # --------------------------------------------------------------------------
 # Fetch helpers
 # --------------------------------------------------------------------------
+
+# The same identity crawl-access uses to build the shared sample. Keeping one
+# user-agent across all five skills is not cosmetic: the sample is validated
+# with one UA and then re-fetched by each skill, so a different UA here means
+# the pages that were checked are not the pages that get measured. lemonde.fr
+# served 353 KB of content to the browser string and a 3 KB bot challenge to the
+# audit string, which is why 21 of its 25 "pages" looked empty. The honest
+# suffix is retained so the traffic remains attributable and the request is
+# never disguised.
+AUDIT_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+            " (+brand-ai-readiness-audit; read-only diagnostic)")
+
+
+# Markers left by common bot-management vendors on their challenge pages. Such a
+# page arrives with HTTP 200, so it passes every status check, and its contents
+# then get measured and attributed to the site. lemonde.fr serves a 3 KB F5
+# "Client Challenge" document for most URLs; auditing those reported that 21 of
+# 25 pages had no navigation, no readable answer and no dates.
+_CHALLENGE_TITLE_RE = re.compile(
+    r"<title[^>]*>\s*(?:just a moment|attention required|client challenge|"
+    r"checking your browser|please wait|security check|access denied|"
+    r"verifying you are human|pardon our interruption|bot verification|"
+    r"are you a robot|one moment, please)", re.IGNORECASE)
+
+_CHALLENGE_MARKER_RE = re.compile(
+    r"cf-browser-verification|__cf_chl|cf_chl_|/cdn-cgi/challenge-platform/|"
+    r"_Incapsula_Resource|distil_r_captcha|px-captcha|/_sec/cp_challenge/|"
+    r"datadome|awswaf|_fs-ch-", re.IGNORECASE)
+
+
+def is_bot_challenge(html: str) -> bool:
+    """True when a 200 response is a bot-management interstitial, not content.
+
+    The size ceiling keeps a real article that happens to mention one of these
+    strings from being discarded; interstitials are only a few kilobytes.
+    """
+    if not html or len(html) > 15_000:
+        return False
+    return bool(_CHALLENGE_TITLE_RE.search(html) or _CHALLENGE_MARKER_RE.search(html))
+
 
 # Wall-clock budget. urlopen's timeout is per-socket, so a slow site with a
 # large sample can overrun the marketplace's 5-minute ceiling even though no
@@ -302,12 +374,15 @@ def fetch_raw_html(url: str, timeout: int) -> tuple[str | None, str | None]:
 def _fetch_raw_html_uncached(url: str, timeout: int) -> tuple[str | None, str | None]:
     try:
         req = request.Request(url, headers={
-            'User-Agent': 'Mozilla/5.0 (compatible; brand-ai-readiness-audit/1.0; +https://example.com/audit)'
+            'User-Agent': AUDIT_UA
         })
         with request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             charset = resp.headers.get_content_charset() or 'utf-8'
-            return raw.decode(charset, errors='replace'), None
+            html = raw.decode(charset, errors='replace')
+            if is_bot_challenge(html):
+                return None, 'bot-management interstitial returned instead of page content'
+            return html, None
     except Exception as e:
         return None, f"{type(e).__name__}: {e}"
 
@@ -413,7 +488,7 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int) ->
         raw_facts['price'].append(extract_price(raw_html))
         raw_facts['availability'].append(extract_availability(raw_html))
         raw_facts['specs'].append(extract_specifications(raw_html))
-        raw_facts['nav_links'].append(extract_navigation_links(raw_html))
+        raw_facts['nav_links'].append(extract_navigation_links(raw_html, url))
         
         # Detect JS render signals
         signals = detect_js_render_signals(raw_html)

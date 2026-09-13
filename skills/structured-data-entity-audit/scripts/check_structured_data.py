@@ -65,6 +65,47 @@ COMMON_NAMES = [
 ]
 
 
+# The same identity crawl-access uses to build the shared sample. Keeping one
+# user-agent across all five skills is not cosmetic: the sample is validated
+# with one UA and then re-fetched by each skill, so a different UA here means
+# the pages that were checked are not the pages that get measured. lemonde.fr
+# served 353 KB of content to the browser string and a 3 KB bot challenge to the
+# audit string, which is why 21 of its 25 "pages" looked empty. The honest
+# suffix is retained so the traffic remains attributable and the request is
+# never disguised.
+AUDIT_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+            " (+brand-ai-readiness-audit; read-only diagnostic)")
+
+
+# Markers left by common bot-management vendors on their challenge pages. Such a
+# page arrives with HTTP 200, so it passes every status check, and its contents
+# then get measured and attributed to the site. lemonde.fr serves a 3 KB F5
+# "Client Challenge" document for most URLs; auditing those reported that 21 of
+# 25 pages had no navigation, no readable answer and no dates.
+_CHALLENGE_TITLE_RE = re.compile(
+    r"<title[^>]*>\s*(?:just a moment|attention required|client challenge|"
+    r"checking your browser|please wait|security check|access denied|"
+    r"verifying you are human|pardon our interruption|bot verification|"
+    r"are you a robot|one moment, please)", re.IGNORECASE)
+
+_CHALLENGE_MARKER_RE = re.compile(
+    r"cf-browser-verification|__cf_chl|cf_chl_|/cdn-cgi/challenge-platform/|"
+    r"_Incapsula_Resource|distil_r_captcha|px-captcha|/_sec/cp_challenge/|"
+    r"datadome|awswaf|_fs-ch-", re.IGNORECASE)
+
+
+def is_bot_challenge(html: str) -> bool:
+    """True when a 200 response is a bot-management interstitial, not content.
+
+    The size ceiling keeps a real article that happens to mention one of these
+    strings from being discarded; interstitials are only a few kilobytes.
+    """
+    if not html or len(html) > 15_000:
+        return False
+    return bool(_CHALLENGE_TITLE_RE.search(html) or _CHALLENGE_MARKER_RE.search(html))
+
+
 # Wall-clock budget. urlopen's timeout is per-socket, so a slow site with a
 # large sample can overrun the marketplace's 5-minute ceiling even though no
 # single request misbehaved. When the deadline passes we stop fetching and
@@ -110,12 +151,15 @@ def fetch_html(url: str, timeout: int) -> tuple[str | None, str | None]:
 def _fetch_html_uncached(url: str, timeout: int) -> tuple[str | None, str | None]:
     try:
         req = request.Request(url, headers={
-            'User-Agent': 'Mozilla/5.0 (compatible; brand-ai-readiness-audit/1.0; +https://example.com/audit)'
+            'User-Agent': AUDIT_UA
         })
         with request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             charset = resp.headers.get_content_charset() or 'utf-8'
-            return raw.decode(charset, errors='replace'), None
+            html = raw.decode(charset, errors='replace')
+            if is_bot_challenge(html):
+                return None, 'bot-management interstitial returned instead of page content'
+            return html, None
     except Exception as e:
         return None, f"{type(e).__name__}: {e}"
 
@@ -320,22 +364,24 @@ def extract_availability_from_visible(html: str) -> str | None:
 
 
 def check_name_collision_risk(brand_name: str) -> bool:
-    """Check if brand name is ambiguous/common."""
+    """Check whether the brand name collides with an existing common noun.
+
+    What makes a name ambiguous is that it is already a word with another
+    referent -- Apple, Delta, Summit -- so a retrieval system has to decide which
+    entity is meant. Length is unrelated to that and was previously the deciding
+    test: any single-word name under eight characters was called ambiguous, which
+    is precisely backwards. Coined short names like Zillow, Stripe and Kodak are
+    among the most distinctive identifiers in existence, and calling them a
+    collision risk raised a high-severity finding on most short-named brands.
+    """
     if not brand_name:
         return False
-    
-    name_lower = brand_name.lower().strip()
-    
-    # Check against common names
-    for common in COMMON_NAMES:
-        if common in name_lower or name_lower in common:
-            return True
-    
-    # Single common word names
-    if len(name_lower.split()) == 1 and len(name_lower) < 8:
-        return True
-    
-    return False
+
+    # Whole-word match only. Substring matching in both directions meant
+    # 'prime' flagged "Primer" and a two-letter name matched by being contained
+    # in an entry, neither of which is a name collision.
+    words = set(re.findall(r'[a-z]+', brand_name.lower()))
+    return bool(words & set(COMMON_NAMES))
 
 
 def extract_brand_descriptor(html: str) -> str | None:

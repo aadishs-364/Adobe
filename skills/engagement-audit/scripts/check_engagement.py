@@ -25,6 +25,47 @@ from datetime import datetime, timezone
 from urllib import parse, request
 
 
+# The same identity crawl-access uses to build the shared sample. Keeping one
+# user-agent across all five skills is not cosmetic: the sample is validated
+# with one UA and then re-fetched by each skill, so a different UA here means
+# the pages that were checked are not the pages that get measured. lemonde.fr
+# served 353 KB of content to the browser string and a 3 KB bot challenge to the
+# audit string, which is why 21 of its 25 "pages" looked empty. The honest
+# suffix is retained so the traffic remains attributable and the request is
+# never disguised.
+AUDIT_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+            " (+brand-ai-readiness-audit; read-only diagnostic)")
+
+
+# Markers left by common bot-management vendors on their challenge pages. Such a
+# page arrives with HTTP 200, so it passes every status check, and its contents
+# then get measured and attributed to the site. lemonde.fr serves a 3 KB F5
+# "Client Challenge" document for most URLs; auditing those reported that 21 of
+# 25 pages had no navigation, no readable answer and no dates.
+_CHALLENGE_TITLE_RE = re.compile(
+    r"<title[^>]*>\s*(?:just a moment|attention required|client challenge|"
+    r"checking your browser|please wait|security check|access denied|"
+    r"verifying you are human|pardon our interruption|bot verification|"
+    r"are you a robot|one moment, please)", re.IGNORECASE)
+
+_CHALLENGE_MARKER_RE = re.compile(
+    r"cf-browser-verification|__cf_chl|cf_chl_|/cdn-cgi/challenge-platform/|"
+    r"_Incapsula_Resource|distil_r_captcha|px-captcha|/_sec/cp_challenge/|"
+    r"datadome|awswaf|_fs-ch-", re.IGNORECASE)
+
+
+def is_bot_challenge(html: str) -> bool:
+    """True when a 200 response is a bot-management interstitial, not content.
+
+    The size ceiling keeps a real article that happens to mention one of these
+    strings from being discarded; interstitials are only a few kilobytes.
+    """
+    if not html or len(html) > 15_000:
+        return False
+    return bool(_CHALLENGE_TITLE_RE.search(html) or _CHALLENGE_MARKER_RE.search(html))
+
+
 # Wall-clock budget. urlopen's timeout is per-socket, so a slow site with a
 # large sample can overrun the marketplace's 5-minute ceiling even though no
 # single request misbehaved. When the deadline passes we stop fetching and
@@ -71,12 +112,15 @@ def fetch_html(url: str, timeout: int, follow_redirects: bool = True) -> tuple[s
 def _fetch_html_uncached(url: str, timeout: int, follow_redirects: bool = True) -> tuple[str | None, dict | None, str | None, str | None]:
     try:
         req = request.Request(url, headers={
-            'User-Agent': 'Mozilla/5.0 (compatible; brand-ai-readiness-audit/1.0; +https://example.com/audit)'
+            'User-Agent': AUDIT_UA
         })
         with request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             charset = resp.headers.get_content_charset() or 'utf-8'
-            return raw.decode(charset, errors='replace'), dict(resp.headers), resp.url, None
+            html = raw.decode(charset, errors='replace')
+            if is_bot_challenge(html):
+                return None, dict(resp.headers), resp.url, 'bot-management interstitial returned instead of page content'
+            return html, dict(resp.headers), resp.url, None
     except Exception as e:
         return None, None, None, f"{type(e).__name__}: {e}"
 
@@ -236,15 +280,18 @@ def find_search_input(html: str) -> bool:
 
 
 def check_breadcrumbs(html: str) -> bool:
-    """Check for breadcrumb navigation."""
-    # Look for nav with aria-label breadcrumb
-    if re.search(r'<nav[^>]+aria-label=["\']breadcrumb', html, re.IGNORECASE):
+    """Check for breadcrumb navigation.
+
+    Matches any element that names itself a breadcrumb, rather than only the two
+    idioms `<nav aria-label="breadcrumb">` and `<ol class="breadcrumb">`. Sites
+    write the same component as `<div class="breadcrumbs">` or
+    `<ul class="c-breadcrumb__list">` just as often, and treating those as
+    absent reported missing orientation on sites that display a trail.
+    """
+    if re.search(r'<[a-z]+[^>]+(?:class|id|aria-label)=["\'][^"\']*breadcrumb',
+                 html, re.IGNORECASE):
         return True
-    
-    # Look for ol.breadcrumb
-    if re.search(r'<ol[^>]+class=["\'][^"\']*breadcrumb', html, re.IGNORECASE):
-        return True
-    
+
     # Look for BreadcrumbList JSON-LD
     jsonld_blocks = re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', 
                                html, re.IGNORECASE | re.DOTALL)
@@ -592,16 +639,23 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int, st
         })
     
     # EN-06: Orientation affordances present
-    if no_breadcrumbs > pages_sampled * 0.5:
+    # Breadcrumbs and related-content links are two ways to solve the same
+    # problem: telling a mid-journey visitor where they are and where to go
+    # next. Failing on the breadcrumb count alone condemned sites that orient
+    # readers entirely through related links -- while printing evidence that
+    # claimed both were missing, which was often not what was observed.
+    no_orientation = min(no_breadcrumbs, no_related)
+    if no_orientation > pages_sampled * 0.5:
         checks.append({
             'check_id': 'EN-06',
             'title': 'Orientation affordances present',
             'status': 'fail',
-            'evidence': f'No breadcrumbs on {no_breadcrumbs}/{pages_sampled} pages; no related content on {no_related}/{pages_sampled} pages.',
+            'evidence': f'Neither breadcrumbs nor related-content links on {no_orientation}/{pages_sampled} pages '
+                        f'(no breadcrumbs on {no_breadcrumbs}, no related content on {no_related}).',
             'severity_input': {
                 'impact': 'friction',
                 'scope': 'section',
-                'affected_count': no_breadcrumbs,
+                'affected_count': no_orientation,
                 'sample_size': pages_sampled
             },
             'suggested_action': {

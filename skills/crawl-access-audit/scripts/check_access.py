@@ -98,12 +98,18 @@ def fetch(url: str, ua: str, timeout: int = 10, retries: int = 1):
     """
     last_err = None
     for attempt in range(retries + 1):
-        req = request.Request(url, headers={
-            "User-Agent": ua + AUDIT_UA_SUFFIX,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-        })
         try:
+            # Request() parses the URL and raises on anything it cannot read, so
+            # it belongs inside the guard. Sites publish unresolved template
+            # syntax in robots.txt -- danluu.com ships a literal
+            # 'Sitemap: {{ site.url }}/sitemap.xml' -- and with the constructor
+            # outside the try that ValueError escaped every caller and killed the
+            # entrypoint skill outright, so no report was produced at all.
+            req = request.Request(url, headers={
+                "User-Agent": ua + AUDIT_UA_SUFFIX,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+            })
             with request.urlopen(req, timeout=clamp_timeout(timeout)) as resp:
                 raw = resp.read(600_000)
                 charset = resp.headers.get_content_charset() or "utf-8"
@@ -167,7 +173,13 @@ def parse_robots(text: str):
             expecting_agent = False
             current["rules"].append((field == "allow", value, i))
         elif field == "sitemap":
-            sitemaps.append((value, i))
+            # A Sitemap: line is only useful if it names a URL a crawler can
+            # request. Static site generators ship robots.txt with the template
+            # placeholder unrendered -- danluu.com publishes a literal
+            # 'Sitemap: {{ site.url }}/sitemap.xml' -- and taking that at face
+            # value reported a discoverable sitemap that no crawler can reach.
+            if value.lower().startswith(("http://", "https://")) and " " not in value:
+                sitemaps.append((value, i))
 
     return groups, sitemaps
 
@@ -207,6 +219,69 @@ def rule_pattern(pattern: str):
     body = pattern[:-1] if anchored else pattern
     regex = "".join(".*" if ch == "*" else re.escape(ch) for ch in body)
     return re.compile(regex + ("$" if anchored else ""))
+
+
+# Status codes an edge returns when it declines to serve a client, as opposed to
+# codes that describe the resource. A 404 means the page is missing; a 403 means
+# "not you". Only the latter group can be caused by the auditor itself, so only
+# it can turn an availability check into a statement about the audit rather than
+# about the site.
+BOT_DEFENCE_STATUSES = frozenset({401, 403, 405, 406, 418, 429, 503})
+
+
+# Any href, quoted with " or ' or left unquoted. HTML5 permits unquoted
+# attribute values and size-conscious sites use them -- danluu.com ships
+# `<a href=#pt>` throughout -- so a quotes-only pattern silently sees a page
+# with 209 links as a page with none, which both empties the crawl sample and
+# strips the site's own URL structure out of type classification.
+HREF_RE = re.compile(
+    r'''href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s">]+))''',
+    re.IGNORECASE)
+
+
+# Markers left by the common bot-management vendors on their challenge pages.
+# Matched against the document title and against vendor-specific asset paths and
+# script hooks, both of which are stable and do not appear in ordinary content.
+_CHALLENGE_TITLE_RE = re.compile(
+    r"<title[^>]*>\s*(?:just a moment|attention required|client challenge|"
+    r"checking your browser|please wait|security check|access denied|"
+    r"verifying you are human|pardon our interruption|bot verification|"
+    r"are you a robot|one moment, please)", re.IGNORECASE)
+
+_CHALLENGE_MARKER_RE = re.compile(
+    r"cf-browser-verification|__cf_chl|cf_chl_|/cdn-cgi/challenge-platform/|"
+    r"_Incapsula_Resource|distil_r_captcha|px-captcha|/_sec/cp_challenge/|"
+    r"datadome|awswaf|_fs-ch-", re.IGNORECASE)
+
+# Challenge interstitials are tiny. Requiring a small document keeps a real
+# article that happens to mention one of these strings from being discarded.
+_CHALLENGE_MAX_BYTES = 15_000
+
+
+def is_bot_challenge(html: str) -> bool:
+    """True when a 200 response is a bot-management interstitial, not content.
+
+    These pages are the most damaging thing an auditor can mistake for a page,
+    because they arrive with HTTP 200 and so pass every status check. lemonde.fr
+    serves a 3 KB F5 "Client Challenge" document for most URLs; taking those at
+    face value reported that 21 of 25 pages had no navigation, no readable
+    answer, no breadcrumbs and no dates -- a critical finding and a cascade of
+    medium ones, all describing the interstitial rather than Le Monde.
+    """
+    if not html or len(html) > _CHALLENGE_MAX_BYTES:
+        return False
+    return bool(_CHALLENGE_TITLE_RE.search(html) or _CHALLENGE_MARKER_RE.search(html))
+
+
+def hrefs(html: str) -> list[str]:
+    """Every href in the document, minus pure in-page fragments."""
+    out = []
+    for m in HREF_RE.finditer(html or ""):
+        value = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        value = value.split("#", 1)[0]
+        if value:
+            out.append(value)
+    return out
 
 
 UTILITY_PATH_RE = re.compile(
@@ -282,11 +357,12 @@ def check(check_id, title, status, evidence, impact=None, scope=None,
 # --------------------------------------------------------------------------
 
 
-def classify_site_type(html: str, urls: list[str], origin: str = "") -> str:
-    """Infer site type from homepage HTML and sampled URLs.
+def site_type_scores(html: str, urls: list[str], origin: str = "") -> dict:
+    """Score homepage HTML and sampled URLs against each site type.
 
-    Returns one of: 'ecommerce', 'editorial', 'saas', 'local-business',
-    'brochure', 'unknown'.
+    Returns the raw score per type; `classify_site_type` turns that into a
+    verdict. Kept separate so the evidence behind a classification can be
+    inspected without re-deriving it.
 
     Weighted scoring, not first-match-wins. A single weak signal must never
     decide the type: a lone currency symbol appears on payment processors,
@@ -304,7 +380,7 @@ def classify_site_type(html: str, urls: list[str], origin: str = "") -> str:
     # the sample alone shows none of the /pricing and /docs structure that makes
     # it recognisably a SaaS site. The navigation a site puts on its homepage is
     # a direct statement of what it considers itself to be.
-    nav_links = re.findall(r'href=["\']([^"\'#]+)["\']', html or "")
+    nav_links = hrefs(html)
 
     # Only the site's own URLs describe how the site is organised. An outbound
     # link says what the site links to, which is a different claim entirely --
@@ -359,6 +435,12 @@ def classify_site_type(html: str, urls: list[str], origin: str = "") -> str:
         scores["editorial"] += 1
     if re.search(r'article:published_time|rel=["\']author["\']', html, re.I):
         scores["editorial"] += 2
+    # A syndication feed is published by sites that emit a stream of dated
+    # entries and by almost nothing else. It is the signal that identifies the
+    # plainest blogs -- danluu.com and overreacted.io both scored zero on every
+    # other editorial cue because neither uses /post/ or /blog/ in its URLs.
+    if re.search(r'<link[^>]+type=["\']application/(?:rss\+xml|atom\+xml)["\']', html, re.I):
+        scores["editorial"] += 3
 
     # --- saas --------------------------------------------------------------
     scores["saas"] += url_hits(["/pricing", "/docs", "/documentation", "/signup",
@@ -370,27 +452,62 @@ def classify_site_type(html: str, urls: list[str], origin: str = "") -> str:
             scores["saas"] += 2
 
     # --- local-business ----------------------------------------------------
-    if re.search(r'"@type"\s*:\s*"(LocalBusiness|Restaurant|Store|Dentist|Hotel)"', html, re.I):
+    # Schema and opening-hours prose were the only signals, and both are absent
+    # from most real premises sites, so this type was never once assigned across
+    # a twenty-site panel. What a place-of-business site reliably has is a way to
+    # find it and a way to visit it: an address, a map, a phone number, and paths
+    # for menus, locations and bookings.
+    if re.search(r'"@type"\s*:\s*"(LocalBusiness|Restaurant|Store|Dentist|Hotel|'
+                 r'CafeOrCoffeeShop|BarOrPub|FoodEstablishment)"', html, re.I):
         scores["local-business"] += 4
     if re.search(r'opening hours|open (mon|tue|wed|thu|fri|sat|sun)|hours of operation', html_lower):
         scores["local-business"] += 3
     if re.search(r'"@type"\s*:\s*"PostalAddress"|itemprop=["\']address["\']', html, re.I):
         scores["local-business"] += 2
-    if "maps.google" in html_lower or "openstreetmap" in html_lower:
+    scores["local-business"] += url_hits([
+        "/menu", "/locations", "/location/", "/hours", "/reservations", "/reserve",
+        "/book-a-table", "/directions", "/find-us", "/visit-us", "/our-stores"]) * 2
+    if "maps.google" in html_lower or "openstreetmap" in html_lower or "maps.app.goo.gl" in html_lower:
         scores["local-business"] += 1
+    # A click-to-call link is something a site publishes when it expects to be
+    # phoned, which distinguishes a premises from a web product.
+    if re.search(r'href=["\']tel:', html, re.I):
+        scores["local-business"] += 2
 
     # --- brochure ----------------------------------------------------------
-    # Weakest category by construction: every site has /about and /contact, so
-    # these only decide the answer when nothing else scored.
+    # Defined by what a site *is*, not by having an /about page: a small set of
+    # standing marketing pages with no catalogue, no feed and no product.
+    # Scoring only /about-style paths gave berkshirehathaway.com -- the canonical
+    # brochure site on the web -- a score of zero, because it has no such pages.
     scores["brochure"] += url_hits(["/about", "/contact", "/team", "/careers", "/company"])
+    catalogue_signal = (scores["ecommerce"] + scores["editorial"] + scores["saas"]) > 0
+    # `urls` is the crawl sample, capped at max_pages; a site that could not fill
+    # it has fewer pages than the cap, which is the defining brochure property.
+    if urls and len(urls) <= 12 and not catalogue_signal:
+        scores["brochure"] += 4
 
-    best = max(scores, key=lambda k: scores[k])
-    top = scores[best]
+    return scores
+
+
+def classify_site_type(html: str, urls: list[str], origin: str = "") -> str:
+    """Pick the site type, or "unknown" when the evidence does not single one out.
+
+    "unknown" is a safe answer -- it suppresses type-specific checks rather than
+    inventing them -- but it was being returned for most real sites, because any
+    strict tie sent the result there. Large sites legitimately score on several
+    axes at once: gov.uk publishes news (editorial) and developer docs (saas),
+    and a university has both. Requiring a clear *margin* instead of a strict
+    win keeps the ambiguous cases safe while letting a decisive leader through.
+    """
+    scores = site_type_scores(html, urls, origin)
+    ranked = sorted(scores.items(), key=lambda kv: -kv[1])
+    best, top = ranked[0]
+    runner_up = ranked[1][1] if len(ranked) > 1 else 0
+
     if top < 3:
         return "unknown"
-    # An ambiguous tie between unrelated types is not a classification.
-    runners = sorted(scores.values(), reverse=True)
-    if len(runners) > 1 and runners[1] == top and best != "brochure":
+    # A lead of one point is noise -- a single extra URL pattern would flip it.
+    if top - runner_up < 2:
         return "unknown"
     return best
 
@@ -413,14 +530,37 @@ def run_checks(start_url, site_type="unknown", max_pages=25, timeout=10):
         ))
         return finish(site, start_url, site_type, started, 0, checks)
 
-    checks.append(check(
-        "CA-00", "Site reachable", "pass",
-        f"GET {origin}/ returned {status} for a browser user-agent.",
-    ))
+    # A refused homepage is not a reachable homepage. Calling it a pass because
+    # bytes came back let the audit proceed on the contents of an error page:
+    # zillow.com, stackoverflow.com and mayoclinic.org each returned 403 here and
+    # were then sampled, classified and scored from the block page's markup.
+    home_blocked = status in BOT_DEFENCE_STATUSES
+    if home_blocked:
+        checks.append(check(
+            "CA-00", "Site reachable", "inconclusive",
+            f"GET {origin}/ returned {status} to a browser user-agent after a retry. The edge is "
+            f"refusing automated clients, so nothing retrieved below describes the site's own "
+            f"content. Checks that need page content are reported as inconclusive.",
+        ))
+        # The body of a block page is not the homepage. Discarding it keeps its
+        # markup out of site-type classification and out of the link sample.
+        home_html = ""
+    else:
+        checks.append(check(
+            "CA-00", "Site reachable", "pass",
+            f"GET {origin}/ returned {status} for a browser user-agent.",
+        ))
 
     # --- CA-01: robots.txt present and parseable ---------------------------
     r_status, _h, robots_text, _e = fetch(origin + "/robots.txt", BROWSER_UA, timeout)
     groups, sitemaps = ([], [])
+
+    # Whether the file's *contents* are known. A 404 counts: it is a definite
+    # statement that no rules exist. A 403/405/418 does not -- the file may say
+    # anything. Checks that read robots.txt must not report a pass from a file
+    # they were never shown; stackoverflow.com (418) and katzsdelicatessen.com
+    # (405) were both cleared of crawler blocks on the strength of zero bytes.
+    robots_readable = (r_status == 200 and bool(robots_text.strip())) or r_status == 404
 
     if r_status == 200 and robots_text.strip():
         groups, sitemaps = parse_robots(robots_text)
@@ -475,10 +615,17 @@ def run_checks(start_url, site_type="unknown", max_pages=25, timeout=10):
                 "effort": "low",
             },
         ))
-    else:
+    elif robots_readable:
         checks.append(check(
             "CA-02", "AI retrieval crawlers allowed in robots.txt", "pass",
             "No live-retrieval AI crawler is disallowed at the site root in robots.txt.",
+        ))
+    else:
+        checks.append(check(
+            "CA-02", "AI retrieval crawlers allowed in robots.txt", "inconclusive",
+            f"robots.txt could not be read (HTTP {r_status}), so the crawl directives are "
+            "unknown. Reporting no blocks here would state a pass based on a file that was "
+            "never retrieved.",
         ))
 
     # --- CA-03: training-crawler policy (informational only) ---------------
@@ -564,6 +711,13 @@ def run_checks(start_url, site_type="unknown", max_pages=25, timeout=10):
                     "effort": "low",
                 },
             ))
+    elif not robots_readable:
+        checks.append(check(
+            "CA-05", "XML sitemap discoverable", "inconclusive",
+            f"robots.txt could not be read (HTTP {r_status}) and the conventional paths were "
+            f"also refused, so whether a sitemap is published could not be determined. The same "
+            f"bot management that hid robots.txt would hide a sitemap that exists.",
+        ))
     else:
         checks.append(check(
             "CA-05", "XML sitemap discoverable", "fail",
@@ -591,7 +745,8 @@ def run_checks(start_url, site_type="unknown", max_pages=25, timeout=10):
         site_type = classify_site_type(home_html, urls, origin)
 
     # --- CA-07 / CA-08: per-page access and indexability -------------------
-    non_200, noindex_pages = [], []
+    non_200, noindex_pages, challenged = [], [], []
+    content_urls = []
     fetched_ok = 0
     for u in urls:
         if out_of_time():
@@ -601,6 +756,14 @@ def run_checks(start_url, site_type="unknown", max_pages=25, timeout=10):
         if s != 200:
             non_200.append((u, s))
             continue
+        # A 200 carrying a bot-management interstitial is a refusal wearing a
+        # success code. It must not enter the shared sample: every downstream
+        # skill would then measure the challenge page and attribute the result
+        # to the site.
+        if is_bot_challenge(body):
+            challenged.append(u)
+            continue
+        content_urls.append(u)
         x_robots = (h.get("X-Robots-Tag") or "").lower()
         meta = re.search(
             r'<meta[^>]+name=["\']robots["\'][^>]*content=["\']([^"\']+)["\']',
@@ -618,7 +781,41 @@ def run_checks(start_url, site_type="unknown", max_pages=25, timeout=10):
         sample_n = fetched_ok
         urls = urls[:fetched_ok]
 
-    if non_200:
+    # Hand downstream only the URLs that returned the site's own content. If a
+    # challenge took every page, pass the attempted list through unchanged so
+    # the other skills hit the same wall and report it, rather than receiving an
+    # empty list they would read as "nothing to audit".
+    if content_urls:
+        urls = content_urls
+
+    if challenged:
+        checks.append(check(
+            "CA-09", "Pages served without a bot challenge", "inconclusive",
+            f"{len(challenged)}/{sample_n} sampled URLs returned HTTP 200 carrying a bot-management "
+            f"interstitial rather than page content. Examples: {'; '.join(challenged[:3])}. These "
+            f"pages were excluded from the shared sample, because measuring a challenge page and "
+            f"attributing the result to the site would misreport every content check. This is a "
+            f"property of the audit's network path, not a defect in the site.",
+        ))
+
+    # Every page refused with a bot-defence code is a statement about the
+    # auditor, not about the site. doctorswithoutborders.org served its homepage
+    # 200 to CA-00 and 200 to CA-04, then 403'd all 25 pages once the walk began
+    # -- the rate limiter had noticed the burst. Reporting that as "25/25 URLs
+    # are broken" produced a critical finding about a site whose URLs all work.
+    refused = [s for _u, s in non_200 if s in BOT_DEFENCE_STATUSES]
+    uniformly_refused = bool(non_200) and len(refused) == len(non_200) == sample_n
+
+    if uniformly_refused:
+        codes = ", ".join(str(c) for c in sorted(set(refused)))
+        checks.append(check(
+            "CA-07", "Sampled pages return 200", "inconclusive",
+            f"All {sample_n} sampled URLs returned {codes} to this auditor, including URLs that "
+            f"returned 200 earlier in this run. A uniform refusal of every page is bot management "
+            f"responding to automated traffic, not evidence that the pages are broken, so page-level "
+            f"availability could not be assessed. Re-run from a permitted network to verify.",
+        ))
+    elif non_200:
         rate = len(non_200) / sample_n if sample_n else 0
         checks.append(check(
             "CA-07", "Sampled pages return 200", "fail",
@@ -639,14 +836,19 @@ def run_checks(start_url, site_type="unknown", max_pages=25, timeout=10):
             f"All {sample_n} sampled URLs returned 200.",
         ))
 
+    # Only pages that actually returned 200 were read for robots directives, so
+    # they are the only honest denominator. Counting the whole sample reported
+    # "no noindex found across 25 sampled pages" for a site that served 25 403s.
+    inspected = sample_n - len(non_200) - len(challenged)
+
     if noindex_pages:
-        rate = len(noindex_pages) / sample_n if sample_n else 0
+        rate = len(noindex_pages) / inspected if inspected else 0
         checks.append(check(
             "CA-08", "Content pages are indexable", "fail",
-            f"{len(noindex_pages)}/{sample_n} sampled pages carry a noindex directive. "
+            f"{len(noindex_pages)}/{inspected} retrieved pages carry a noindex directive. "
             "Examples: " + "; ".join(f"{u} (via {src})" for u, src in noindex_pages[:3]) + ".",
             impact="blocks", scope=scope_from_rate(rate),
-            affected=len(noindex_pages), sample=sample_n,
+            affected=len(noindex_pages), sample=inspected,
             action={
                 "summary": "Remove noindex from pages meant to be publicly discoverable.",
                 "detail": "noindex on a live content page is usually a staging directive that "
@@ -656,10 +858,15 @@ def run_checks(start_url, site_type="unknown", max_pages=25, timeout=10):
                 "effort": "low",
             },
         ))
-    elif sample_n:
+    elif inspected:
         checks.append(check(
             "CA-08", "Content pages are indexable", "pass",
-            f"No noindex directive found across {sample_n} sampled pages.",
+            f"No noindex directive found across {inspected} retrieved pages.",
+        ))
+    else:
+        checks.append(check(
+            "CA-08", "Content pages are indexable", "inconclusive",
+            "No sampled page returned 200, so no robots directive could be read.",
         ))
 
     return finish(site, start_url, site_type, started, sample_n, checks, urls)
@@ -791,8 +998,7 @@ def collect_urls(origin, sitemap_urls, home_html, max_pages, timeout, robots_gro
     # sitemap sufficient when every URL in it pointed somewhere out of scope.
     # Homepage links also reach the sections a site chose to promote, which a
     # sitemap ordered alphabetically by language never will.
-    links = [parse.urljoin(origin + "/", href)
-             for href in re.findall(r'href=["\']([^"\'#]+)["\']', home_html or "")]
+    links = [parse.urljoin(origin + "/", href) for href in hrefs(home_html)]
     unique = dedupe(links + found) if len(unique) < max_pages else dedupe(found + links)
 
     # Stratify by first path segment, then by depth within it. Depth alone is a

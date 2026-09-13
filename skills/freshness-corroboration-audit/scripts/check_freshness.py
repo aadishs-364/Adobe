@@ -31,6 +31,47 @@ EXPIRING_CONTENT = [
 ]
 
 
+# The same identity crawl-access uses to build the shared sample. Keeping one
+# user-agent across all five skills is not cosmetic: the sample is validated
+# with one UA and then re-fetched by each skill, so a different UA here means
+# the pages that were checked are not the pages that get measured. lemonde.fr
+# served 353 KB of content to the browser string and a 3 KB bot challenge to the
+# audit string, which is why 21 of its 25 "pages" looked empty. The honest
+# suffix is retained so the traffic remains attributable and the request is
+# never disguised.
+AUDIT_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+            " (+brand-ai-readiness-audit; read-only diagnostic)")
+
+
+# Markers left by common bot-management vendors on their challenge pages. Such a
+# page arrives with HTTP 200, so it passes every status check, and its contents
+# then get measured and attributed to the site. lemonde.fr serves a 3 KB F5
+# "Client Challenge" document for most URLs; auditing those reported that 21 of
+# 25 pages had no navigation, no readable answer and no dates.
+_CHALLENGE_TITLE_RE = re.compile(
+    r"<title[^>]*>\s*(?:just a moment|attention required|client challenge|"
+    r"checking your browser|please wait|security check|access denied|"
+    r"verifying you are human|pardon our interruption|bot verification|"
+    r"are you a robot|one moment, please)", re.IGNORECASE)
+
+_CHALLENGE_MARKER_RE = re.compile(
+    r"cf-browser-verification|__cf_chl|cf_chl_|/cdn-cgi/challenge-platform/|"
+    r"_Incapsula_Resource|distil_r_captcha|px-captcha|/_sec/cp_challenge/|"
+    r"datadome|awswaf|_fs-ch-", re.IGNORECASE)
+
+
+def is_bot_challenge(html: str) -> bool:
+    """True when a 200 response is a bot-management interstitial, not content.
+
+    The size ceiling keeps a real article that happens to mention one of these
+    strings from being discarded; interstitials are only a few kilobytes.
+    """
+    if not html or len(html) > 15_000:
+        return False
+    return bool(_CHALLENGE_TITLE_RE.search(html) or _CHALLENGE_MARKER_RE.search(html))
+
+
 # Wall-clock budget. urlopen's timeout is per-socket, so a slow site with a
 # large sample can overrun the marketplace's 5-minute ceiling even though no
 # single request misbehaved. When the deadline passes we stop fetching and
@@ -78,12 +119,15 @@ def _fetch_html_uncached(url: str, timeout: int) -> tuple[str | None, dict | Non
     """Fetch HTML. Returns (html, headers, error)."""
     try:
         req = request.Request(url, headers={
-            'User-Agent': 'Mozilla/5.0 (compatible; brand-ai-readiness-audit/1.0; +https://example.com/audit)'
+            'User-Agent': AUDIT_UA
         })
         with request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             charset = resp.headers.get_content_charset() or 'utf-8'
-            return raw.decode(charset, errors='replace'), dict(resp.headers), None
+            html = raw.decode(charset, errors='replace')
+            if is_bot_challenge(html):
+                return None, dict(resp.headers), 'bot-management interstitial returned instead of page content'
+            return html, dict(resp.headers), None
     except Exception as e:
         return None, None, f"{type(e).__name__}: {e}"
 
@@ -183,9 +227,47 @@ def tag_value(html: str, key_attr: str, key_value: str, want: str = 'content') -
 FACTS_PAGE_PATHS = ('/about', '/about-us', '/aboutus', '/company', '/who-we-are',
                     '/our-story', '/brand', '/press', '/newsroom', '/faq', '/info')
 
+def _facts_page_candidates(origin: str, timeout: int) -> list[str]:
+    """Candidate facts-page URLs, taken from the homepage's own links first.
+
+    Guessing conventional paths only finds a facts page that lives at one. Sites
+    routinely file theirs elsewhere -- gov.uk publishes it at /help/about-govuk --
+    and reporting "no canonical facts page" at high severity for a site that has
+    one is the kind of confident wrong answer that discredits the whole report.
+    The site's own navigation is the authority on where its pages are, so it is
+    consulted before falling back to the conventional list.
+    """
+    candidates = []
+    try:
+        req = request.Request(origin + '/', headers={'User-Agent': AUDIT_UA})
+        with request.urlopen(req, timeout=clamp_timeout(timeout)) as resp:
+            charset = resp.headers.get_content_charset() or 'utf-8'
+            home = resp.read(600_000).decode(charset, errors='replace')
+    except Exception:
+        home = ''
+
+    for m in re.finditer(r'''href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s">]+))''',
+                         home, re.IGNORECASE):
+        href = (m.group(1) or m.group(2) or m.group(3) or '').split('#')[0].strip()
+        if not href:
+            continue
+        absolute = parse.urljoin(origin + '/', href)
+        if parse.urlsplit(absolute).netloc != parse.urlsplit(origin).netloc:
+            continue
+        # Match on the path, which is stable across languages far more often
+        # than link text: /a-propos, /sobre-nosotros and /ueber-uns all differ,
+        # but "about"/"company"/"quienes" appear in the URL a site chose.
+        if re.search(r'/(?:about|a-propos|apropos|ueber-uns|chi-siamo|sobre|'
+                     r'quienes|company|who-we-are|our-story|overview)',
+                     parse.urlsplit(absolute).path, re.IGNORECASE):
+            if absolute not in candidates:
+                candidates.append(absolute)
+
+    return candidates[:6] + [origin + p for p in FACTS_PAGE_PATHS]
+
 
 def probe_facts_page(start_url: str, brand_name: str, timeout: int):
-    """Ask the site whether it has an about-style page, at the usual addresses.
+    """Ask the site whether it has an about-style page.
 
     Returns (found, url_or_None). A page counts only if it returns 200 and
     carries enough prose to quote -- a redirect to the homepage or a stub does
@@ -193,14 +275,11 @@ def probe_facts_page(start_url: str, brand_name: str, timeout: int):
     """
     parts = parse.urlsplit(start_url)
     origin = f'{parts.scheme}://{parts.netloc}'
-    for path in FACTS_PAGE_PATHS:
+    for candidate in _facts_page_candidates(origin, timeout):
         if out_of_time():
             break
-        candidate = origin + path
         try:
-            req = request.Request(candidate, headers={
-                'User-Agent': 'Mozilla/5.0 (compatible; brand-ai-readiness-audit/1.0; '
-                              '+https://example.com/audit)'})
+            req = request.Request(candidate, headers={'User-Agent': AUDIT_UA})
             with request.urlopen(req, timeout=clamp_timeout(timeout)) as resp:
                 if resp.status != 200:
                     continue

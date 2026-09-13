@@ -174,7 +174,15 @@ def compose(outputs: list[dict], site: str) -> dict:
     counts = {s: sum(1 for f in findings if f["severity"] == s)
               for s in ("critical", "high", "medium", "low")}
 
-    pages = max((o.get("run", {}).get("pages_sampled", 0) for o in outputs), default=0)
+    # The coverage floor, not the ceiling. Skills re-fetch the shared sample, and a
+    # site can serve fewer pages to the later ones than it served to the first --
+    # lemonde.fr handed crawl-access 25 pages and then challenged 21 of the 25
+    # re-fetches, so the content skills measured 4. Taking the maximum printed
+    # "Pages Sampled: 25" above findings whose own evidence read "1/4 pages",
+    # claiming coverage no check actually had. Every evidence string carries its own
+    # exact denominator; this headline is only meaningful if it undercuts none of them.
+    sampled = [o.get("run", {}).get("pages_sampled", 0) for o in outputs]
+    pages = min([n for n in sampled if n], default=0)
     site_type = next((o["target"].get("site_type") for o in outputs
                       if o.get("target", {}).get("site_type")), "unknown")
     degraded = [o for o in outputs if o.get("run", {}).get("degraded")]
