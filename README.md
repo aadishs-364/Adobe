@@ -101,6 +101,22 @@ The other three sub-skills take the same arguments as `check_render.py`.
 | `--timeout` | Per-request timeout in seconds (default 10) |
 | `--budget` | Wall-clock fetch seconds, keeping a run inside the 5-minute ceiling |
 
+## What the pipeline needs to run correctly
+
+Four preconditions. `run_audit.py` and the orchestrator `SKILL.md` satisfy all of them; they matter when driving the skills directly.
+
+1. **Python 3.9+ and outbound HTTPS.** No packages to install. The audit measures a live site, so with no network every check is `inconclusive` — correctly, but the run tells you nothing.
+2. **`crawl-access-audit` runs first.** It is the only skill that produces the `site_type` and the shared page sample. Nothing downstream is meaningful without it.
+3. **The other four get `--urls-file` *and* `--site-type` from that output.** Read `target.site_type` and pass `--urls-file` pointing at the crawl-access JSON. Do not guess the type and do not omit the sample file.
+4. **All five JSONs land in one directory** for `compose_report.py --checks-dir`. It reads every `*.json` there and ignores anything that is not a check output, so a leftover `audit-report.json` from a previous run is harmless.
+
+A healthy run leaves five check files plus `audit-report.json` and `audit-report.md`. Two symptoms mean the wiring is wrong rather than the site being at fault:
+
+- **Every finding says `0/1 pages` or `1-page sample`** — a skill ran without `--urls-file` and audited only the start URL while reporting as though it described the whole site.
+- **Findings that contradict the site type** — for example missing `Product` schema on a docs site — means `--site-type` was guessed instead of read from crawl-access.
+
+A run that is mostly `inconclusive` with `CA-00`, `CA-07` or `CA-09` present is the opposite: the pipeline worked and the site refused the auditor. That is a reported observation, not a failure to fix.
+
 ## Output
 
 Each sub-skill emits `schemas/check-output.schema.json`: a `checks` array of `check_id`, `title`, `status` (`pass` / `fail` / `inconclusive`), a literal `evidence` string, and `impact` + `scope` for the orchestrator to turn into severity.

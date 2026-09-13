@@ -542,6 +542,15 @@ def main():
         sys.exit(1)
 
     # Write JSON report
+    # The audited pages have already been fetched by this point, so a missing
+    # output directory must not be what loses the run. crawl-access creates it
+    # and normally runs first, which masked this everywhere except when a skill
+    # is invoked on its own or asked to write somewhere new -- and then it did
+    # the whole crawl and died on the final line.
+    out_dir = os.path.dirname(args.out)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
 
