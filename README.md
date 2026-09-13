@@ -16,16 +16,16 @@ exists → discovered → accessible → readable → understood → trusted →
                                                                           oriented → engaged → acts
 ```
 
-A break at any stage makes every later stage irrelevant. The decomposition follows the funnel, one skill per stage, because that is where the seams genuinely are — not because five sounded better than one.
+A break at any stage makes every later stage irrelevant. The decomposition follows the funnel, one skill per stage, because that is where the seams genuinely are — not because six sounded better than one.
 
-| Skill | Stage | Question |
+| Skill | Stage | What it does |
 |---|---|---|
-| `audit-orchestrator` **(entrypoint)** | — | Composes everything into one prioritized report |
-| `crawl-access-audit` | accessible | Can an AI crawler get in? |
-| `render-extractability-audit` | readable | Can a machine read the facts once in? |
-| `structured-data-entity-audit` | understood | Does it know what the facts mean and whose they are? |
-| `freshness-corroboration-audit` | trusted | Will it prefer these facts to older ones? |
-| `engagement-audit` | post-click | Does the arriving visitor orient and stay? |
+| `audit-orchestrator` **(entrypoint)** | — | Classifies the site, builds the shared page sample, delegates to the five below, then dedupes, assigns severity and emits one prioritized report |
+| `crawl-access-audit` | accessible | Can an AI crawler get in? Checks `robots.txt` against named AI crawlers, per-UA responses, sitemaps, status codes and `noindex` |
+| `render-extractability-audit` | readable | Can a machine read the facts once in? Checks whether headings, answers and navigation exist in raw HTML rather than only after JavaScript |
+| `structured-data-entity-audit` | understood | Does it know what the facts mean and whose they are? Checks JSON-LD types, entity identity and name ambiguity |
+| `freshness-corroboration-audit` | trusted | Will it prefer these facts to older ones? Checks date signals, a canonical facts page and off-site corroboration |
+| `engagement-audit` | post-click | Does the arriving visitor orient and stay? Checks deep-link citability, breadcrumbs and related-content affordances |
 
 The practical consequence: findings are ordered by funnel stage before severity. A missing `Product` schema is worth nothing while the CDN is returning 403 to every crawler, and the report says so rather than presenting five equal criticals.
 
@@ -56,21 +56,15 @@ python validate_marketplace.py
 
 `render-extractability-audit` detects client-side rendering by comparing raw HTML against the fact classes a page claims to present, rather than by driving a headless browser. That keeps the marketplace installable anywhere and keeps a run inside the time budget, at the cost of not executing JavaScript: a fact that only exists after hydration is reported as absent from raw HTML, which is precisely what an AI crawler that does not render would also see.
 
-## Agent Usage
+## Agent usage
 
 This marketplace is installed into an agent harness. The agent is given the marketplace and a free-form prompt like "audit https://example.com for brand visibility issues".
 
-The agent's entrypoint is the `audit-orchestrator` skill (declared in `marketplace.json` as `"entrypoint": true`). The orchestrator SKILL.md tells the agent what to do: classify the site, build a shared page sample, delegate to sub-skills, compose the report.
-
-No CLI invocation is needed from the agent — the SKILL.md instructions are the interface.
-
-**Example prompt an evaluator might use:**
+The agent's entrypoint is `audit-orchestrator`, declared in `marketplace.json` as `"entrypoint": true`. Its `SKILL.md` is the interface — it tells the agent to classify the site, build the shared sample, delegate to the sub-skills and compose the report. No CLI invocation is needed.
 
 > "Use the brand-ai-readiness-audit marketplace to audit https://airbnb.com and tell me the top 3 things hurting its AI visibility."
 
-The agent reads the orchestrator SKILL.md, follows its instructions to run each sub-skill in sequence, and synthesizes the final report according to the orchestrator's composition logic.
-
-## Quick Start (Recommended)
+## Running it locally
 
 `run_audit.py` runs the whole pipeline against one or more sites and prints a comparison table:
 
@@ -81,191 +75,49 @@ python run_audit.py https://site-a.com https://site-b.com --max-pages 25 --timeo
 
 It runs `crawl-access-audit` first, reads the site type and shared page sample it produced, passes both to the other four skills, and composes the report. Output lands in `run/<domain>/` as `audit-report.json` + `audit-report.md`.
 
-## Manual Testing (CLI)
-
-Each sub-skill can also be run directly. **Order matters:** `crawl-access-audit` must run first, because it produces two things the others need — the detected `site_type` and the shared page sample.
-
-### 1. Create Output Directory
-
-```bash
-mkdir -p run
-```
-
-### 2. Run Crawl Access Audit First
+To run a skill on its own, `crawl-access-audit` must go first — it produces both the `site_type` and the shared sample the others consume:
 
 ```bash
 python skills/crawl-access-audit/scripts/check_access.py \
-  --url https://example.com \
-  --max-pages 25 \
-  --timeout 10 \
-  --out run/crawl-access.json
-```
+  --url https://example.com --out run/crawl-access.json
 
-This writes the detected type to `target.site_type` and the shared page sample to `run.sample_urls`. Read the type back out:
-
-```bash
-site_type=$(python -c "import json; print(json.load(open('run/crawl-access.json'))['target']['site_type'])")
-```
-
-### 3. Run the Remaining Four
-
-Each takes `--site-type` from step 2 and `--urls-file` pointing at the crawl-access output:
-
-```bash
-# Render Extractability Audit
 python skills/render-extractability-audit/scripts/check_render.py \
-  --url https://example.com \
-  --site-type "$site_type" \
-  --urls-file run/crawl-access.json \
-  --max-pages 25 \
-  --timeout 10 \
-  --out run/render-extractability.json
+  --url https://example.com --site-type editorial \
+  --urls-file run/crawl-access.json --out run/render-extractability.json
 
-# Structured Data & Entity Audit
-python skills/structured-data-entity-audit/scripts/check_structured_data.py \
-  --url https://example.com \
-  --site-type "$site_type" \
-  --urls-file run/crawl-access.json \
-  --max-pages 25 \
-  --timeout 10 \
-  --out run/structured-data.json
-
-# Freshness & Corroboration Audit
-python skills/freshness-corroboration-audit/scripts/check_freshness.py \
-  --url https://example.com \
-  --site-type "$site_type" \
-  --urls-file run/crawl-access.json \
-  --max-pages 25 \
-  --timeout 10 \
-  --out run/freshness-corroboration.json
-
-# Engagement Audit
-python skills/engagement-audit/scripts/check_engagement.py \
-  --url https://example.com \
-  --site-type "$site_type" \
-  --urls-file run/crawl-access.json \
-  --max-pages 25 \
-  --timeout 10 \
-  --out run/engagement.json
-```
-
-Omitting `--urls-file` makes a skill audit only the start URL while reporting as though it described the whole site — see Troubleshooting.
-
-### 4. Compose Final Report
-
-Combine all sub-skill outputs into a single prioritized audit report:
-
-```bash
 python skills/audit-orchestrator/scripts/compose_report.py \
-  --checks-dir ./run \
-  --site example.com \
-  --out audit-report.json
+  --checks-dir ./run --site example.com --out audit-report.json
 ```
 
-This generates:
-- **`audit-report.json`** — Complete structured report with findings, recommendations, and monitoring plan
-- **`audit-report.md`** — Human-readable Markdown summary
+The other three sub-skills take the same arguments as `check_render.py`.
 
-## Script Arguments
+| Argument | Description |
+|---|---|
+| `--url` | Start URL to audit (required) |
+| `--out` | Output JSON path (required) |
+| `--site-type` | `ecommerce`, `editorial`, `saas`, `local-business`, `brochure`, `unknown`. Auto-detected by `crawl-access-audit`, which emits it at `target.site_type` |
+| `--urls-file` | The `crawl-access` JSON holding the shared sample. Not accepted by `crawl-access-audit`, which produces it. Omitting it makes a skill audit only the start URL while reporting as though it described the whole site |
+| `--max-pages` | Pages to sample (default 25) |
+| `--timeout` | Per-request timeout in seconds (default 10) |
+| `--budget` | Wall-clock fetch seconds, keeping a run inside the 5-minute ceiling |
 
-### Common Arguments (All Sub-Skills)
+## Output
 
-| Argument | Required | Description | Example |
-|---|---|---|---|
-| `--url` | Yes | Start URL to audit | `https://example.com` |
-| `--out` | Yes | Output JSON file path | `run/check.json` |
-| `--site-type` | Yes* | Site classification | `ecommerce`, `editorial`, `saas`, `local-business`, `brochure`, `unknown` |
-| `--urls-file` | No† | crawl-access JSON holding the shared page sample | `run/crawl-access.json` |
-| `--max-pages` | No | Maximum pages to sample (default: 25) | `50` |
-| `--timeout` | No | Request timeout in seconds (default: 10) | `15` |
+Each sub-skill emits `schemas/check-output.schema.json`: a `checks` array of `check_id`, `title`, `status` (`pass` / `fail` / `inconclusive`), a literal `evidence` string, and `impact` + `scope` for the orchestrator to turn into severity.
 
-*Not required for `crawl-access-audit` — it auto-detects the site type and emits it at `target.site_type` for the others to consume.
-
-†Not accepted by `crawl-access-audit`, which *produces* the sample at `run.sample_urls`. Optional for the other four only in the sense that they degrade rather than crash without it: they fall back to auditing the start URL alone. Always pass it for a real audit.
-
-### Site Type Guide
-
-| Type | Use For | Examples |
-|---|---|---|
-| `ecommerce` | Online stores, product catalogs | Shopify sites, product marketplaces |
-| `editorial` | News, blogs, magazines | News sites, content publishers |
-| `saas` | Software services, web apps | B2B platforms, cloud services |
-| `local-business` | Physical locations | Restaurants, retail stores, services |
-| `brochure` | Company info sites | Corporate websites, portfolios |
-| `unknown` | Unclear or mixed-purpose | Use this when uncertain |
-
-### Orchestrator Arguments
-
-| Argument | Required | Description |
-|---|---|---|
-| `--checks-dir` | Yes | Directory containing sub-skill JSON outputs |
-| `--site` | Yes | Site name (for report headline) |
-| `--out` | No | Output JSON file path (default: `audit-report.json`) |
-
-## Example: Complete Audit Workflow
-
-This is what `run_audit.py` does; it is spelled out here so the wiring is visible.
-
-```bash
-#!/bin/bash
-set -e
-
-SITE_URL="https://example.com"
-MAX_PAGES=25
-TIMEOUT=10
-
-mkdir -p run
-
-# 1. Crawl access runs first: it detects the site type AND builds the shared
-#    page sample that every other skill reuses.
-echo "Running crawl access audit..."
-python skills/crawl-access-audit/scripts/check_access.py \
-  --url "$SITE_URL" --max-pages $MAX_PAGES --timeout $TIMEOUT \
-  --out run/crawl-access.json
-
-# 2. Read back what it detected. Never hardcode the site type -- auditing a
-#    docs site as "ecommerce" flags missing Product schema, a false positive.
-SITE_TYPE=$(python -c "import json; print(json.load(open('run/crawl-access.json'))['target']['site_type'])")
-echo "Detected site type: $SITE_TYPE"
-
-# 3. Remaining four inherit both the type and the sample.
-for skill in \
-  "render-extractability-audit:check_render:render-extractability" \
-  "structured-data-entity-audit:check_structured_data:structured-data" \
-  "freshness-corroboration-audit:check_freshness:freshness-corroboration" \
-  "engagement-audit:check_engagement:engagement"
-do
-  dir="${skill%%:*}"; rest="${skill#*:}"; script="${rest%%:*}"; out="${rest#*:}"
-  echo "Running $dir..."
-  python "skills/$dir/scripts/$script.py" \
-    --url "$SITE_URL" --site-type "$SITE_TYPE" \
-    --urls-file run/crawl-access.json \
-    --max-pages $MAX_PAGES --timeout $TIMEOUT \
-    --out "run/$out.json"
-done
-
-echo "Composing final report..."
-python skills/audit-orchestrator/scripts/compose_report.py \
-  --checks-dir ./run \
-  --site "example.com" \
-  --out audit-report.json
-
-echo "Done! Reports generated:"
-echo "  - audit-report.json (structured data)"
-echo "  - audit-report.md (human-readable)"
-```
+The orchestrator combines them into `audit-report.json` (`schemas/audit-report.schema.json`) — `summary`, `findings`, `inconclusive`, `proactive_recommendations`, `monitoring_plan` — plus `audit-report.md` for humans.
 
 ## Design principles
 
-**Scripts measure, SKILL.md interprets.** All fetching and parsing happens in deterministic scripts that emit JSON. Instructions turn measurements into findings. Evidence is always a literal observation — a status code, a robots.txt line number, a count over a stated sample — never an impression.
+**Scripts measure, SKILL.md interprets.** All fetching and parsing happens in deterministic scripts that emit JSON. Instructions turn measurements into findings. Evidence is always a literal observation — a status code, a `robots.txt` line number, a count over a stated sample — never an impression.
 
-**Inconclusive is a first-class status.** Anything unverified goes to a separate report array, never to `findings`. Absence of evidence is not evidence, and a suspicion reported as a problem is exactly the false positive that makes an audit untrustworthy.
+**Inconclusive is a first-class status.** Anything unverified goes to a separate report array, never to `findings`. Absence of evidence is not evidence, and a suspicion reported as a problem is exactly the false positive that makes an audit untrustworthy. A site that refuses the auditor is reported as unmeasured, not as broken.
 
-**Degrade, never crash.** Optional dependencies missing means reduced coverage honestly reported, not a failed run. Any single skill can fail without aborting the audit.
+**Degrade, never crash.** A skill that cannot fetch reports reduced coverage honestly. Any single skill can fail without aborting the audit.
 
 **Every fix carries its mechanism.** Each suggested action names the funnel stage it repairs, because a fix that cannot explain why it works cannot be prioritized against another.
 
-## Project Layout
+## Layout
 
 ```
 brand-ai-readiness-audit/
@@ -273,155 +125,14 @@ brand-ai-readiness-audit/
   README.md                     This file
   validate_marketplace.py       Spec compliance checker
   run_audit.py                  Local multi-site test runner
-
-  schemas/
-    check-output.schema.json    Contract all sub-skills emit
-    audit-report.schema.json    Final report structure
-  
-  skills/
-    audit-orchestrator/
-      SKILL.md
-      scripts/compose_report.py
-      references/
-        severity-rules.md
-        proactive-recommendations.md
-    
-    crawl-access-audit/
-      SKILL.md
-      scripts/check_access.py
-      references/ai-crawler-agents.md
-    
-    render-extractability-audit/
-      SKILL.md
-      scripts/check_render.py
-      references/fact-class-definitions.md
-    
-    structured-data-entity-audit/
-      SKILL.md
-      scripts/check_structured_data.py
-      references/schema-type-mapping.md
-    
-    freshness-corroboration-audit/
-      SKILL.md
-      scripts/check_freshness.py
-      references/staleness-taxonomy.md
-    
-    engagement-audit/
-      SKILL.md
-      scripts/check_engagement.py
-      references/deep-link-citability-checklist.md
+  schemas/                      check-output + audit-report contracts
+  skills/<skill>/
+    SKILL.md                    Instructions: how to interpret the measurements
+    scripts/                    Deterministic measurement, stdlib only
+    references/                 Progressive-disclosure detail
 ```
 
-## Output Format
-
-### Sub-Skill Outputs
-
-Each sub-skill emits JSON matching `schemas/check-output.schema.json`:
-
-```json
-{
-  "skill": "render-extractability-audit",
-  "target": {
-    "site": "example.com",
-    "start_url": "https://example.com",
-    "site_type": "ecommerce"
-  },
-  "run": {
-    "started_at": "2026-08-30T12:00:00Z",
-    "finished_at": "2026-08-30T12:00:15Z",
-    "pages_sampled": 25,
-    "degraded": false
-  },
-  "checks": [
-    {
-      "check_id": "RE-01",
-      "title": "Primary heading in raw HTML",
-      "status": "pass",
-      "evidence": "Primary heading present in raw HTML on all 25 sampled pages."
-    }
-  ]
-}
-```
-
-### Final Audit Report
-
-The orchestrator combines all checks into `audit-report.json` (matches `schemas/audit-report.schema.json`):
-
-```json
-{
-  "site": "example.com",
-  "audited_at": "2026-08-30T12:01:00Z",
-  "summary": {
-    "total_findings": 5,
-    "critical": 1,
-    "high": 2,
-    "medium": 2,
-    "low": 0,
-    "site_type": "ecommerce",
-    "pages_sampled": 25,
-    "headline": "..."
-  },
-  "findings": [...],
-  "inconclusive": [...],
-  "proactive_recommendations": [...],
-  "monitoring_plan": [...]
-}
-```
-
-Plus `audit-report.md` with human-readable summary, findings list, recommendations, and monitoring plan.
-
-## Validation
-
-```bash
-python validate_marketplace.py
-```
-
-Checks that every skill has a `SKILL.md` with valid frontmatter, that `name` matches its folder, that only spec-allowed frontmatter keys are used, that descriptions stay within 1024 characters, and that the manifest declares exactly one entrypoint.
-
-## Troubleshooting
-
-### Every finding says "1 page sampled"
-
-**Symptom:** Evidence strings read `absent across 1-page sample` or `0/1 pages`, and findings look identical no matter which site you audit.
-
-**Cause:** A sub-skill was run without `--urls-file`, so it audited only the start URL.
-
-**Fix:** Run `crawl-access-audit` first and pass its output to the others:
-```bash
-python skills/crawl-access-audit/scripts/check_access.py --url https://example.com --out run/crawl-access.json
-python skills/structured-data-entity-audit/scripts/check_structured_data.py \
-  --url https://example.com --site-type editorial \
-  --urls-file run/crawl-access.json --out run/structured-data.json
-```
-Or just use `run_audit.py`, which wires this automatically.
-
-### Timeout Errors
-
-**Symptom:** Scripts fail with timeout errors or incomplete samples.
-
-**Fix:** Increase `--timeout` value:
-```bash
-python skills/.../check_*.py --url ... --timeout 30 ...
-```
-
-### Permission Errors
-
-**Symptom:** Cannot write output files.
-
-**Fix:** Ensure output directory exists and is writable:
-```bash
-mkdir -p run
-chmod u+w run
-```
-
-### Site Type Uncertainty
-
-**Symptom:** Unsure which `--site-type` to use.
-
-**Fix:** Use `unknown` — it applies only basic checks and won't produce false positives:
-```bash
---site-type unknown
-```
+`python validate_marketplace.py` checks that every skill has a `SKILL.md` with valid frontmatter, that `name` matches its folder, that only spec-allowed frontmatter keys are used, that descriptions stay within 1024 characters, and that the manifest declares exactly one entrypoint.
 
 ## Guardrails
 
