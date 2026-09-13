@@ -100,11 +100,20 @@ def compose(outputs: list[dict], site: str) -> dict:
     upstream_blocked_stages = set()
 
     # Pass 1 -- find upstream blocks, so override 2 can cap what depends on them.
+    # Only a block affecting the whole sample counts. One noindexed page out of
+    # twenty-five is a defect on that page, not a broken funnel stage, and
+    # treating it as one attaches "an earlier funnel stage is blocked" to every
+    # downstream finding on an otherwise healthy site.
     for out in outputs:
         stage, _cat = SKILL_STAGE.get(out["skill"], ("understood", "discoverability"))
         for c in out["checks"]:
-            if c.get("status") == "fail" and (c.get("severity_input") or {}).get("impact") == "blocks":
-                upstream_blocked_stages.add(STAGE_ORDER.get(stage, 9))
+            si = c.get("severity_input") or {}
+            if c.get("status") != "fail" or si.get("impact") != "blocks":
+                continue
+            affected, sample = si.get("affected_count"), si.get("sample_size")
+            if isinstance(affected, int) and isinstance(sample, int) and sample > 0 and affected < sample:
+                continue
+            upstream_blocked_stages.add(STAGE_ORDER.get(stage, 9))
 
     earliest_block = min(upstream_blocked_stages) if upstream_blocked_stages else None
 
@@ -152,17 +161,28 @@ def compose(outputs: list[dict], site: str) -> dict:
                 "funnel_stage": stage,
                 "source_skill": skill,
                 "check_id": c["check_id"],
+                "severity_input": si,
             })
 
     findings = dedupe(findings)
     findings.sort(key=lambda f: (STAGE_ORDER.get(f["funnel_stage"], 9), RANK[f["severity"]], f["check_id"]))
     for i, f in enumerate(findings, start=1):
         f["id"] = f"F-{i:03d}"
+        # Only needed to decide root-cause folding; not part of the report contract.
+        f.pop("severity_input", None)
 
     counts = {s: sum(1 for f in findings if f["severity"] == s)
               for s in ("critical", "high", "medium", "low")}
 
-    pages = max((o.get("run", {}).get("pages_sampled", 0) for o in outputs), default=0)
+    # The coverage floor, not the ceiling. Skills re-fetch the shared sample, and a
+    # site can serve fewer pages to the later ones than it served to the first --
+    # lemonde.fr handed crawl-access 25 pages and then challenged 21 of the 25
+    # re-fetches, so the content skills measured 4. Taking the maximum printed
+    # "Pages Sampled: 25" above findings whose own evidence read "1/4 pages",
+    # claiming coverage no check actually had. Every evidence string carries its own
+    # exact denominator; this headline is only meaningful if it undercuts none of them.
+    sampled = [o.get("run", {}).get("pages_sampled", 0) for o in outputs]
+    pages = min([n for n in sampled if n], default=0)
     site_type = next((o["target"].get("site_type") for o in outputs
                       if o.get("target", {}).get("site_type")), "unknown")
     degraded = [o for o in outputs if o.get("run", {}).get("degraded")]
@@ -175,11 +195,13 @@ def compose(outputs: list[dict], site: str) -> dict:
     if inconclusive:
         coverage += f" {len(inconclusive)} check(s) could not be verified and are listed separately."
 
-    # Generate proactive recommendations
-    proactive_recs = generate_proactive_recommendations(findings)
-    
-    # Generate monitoring plan
-    monitoring = generate_monitoring_plan()
+    # Advice earned by nothing. When no page responded, the only useful next
+    # step is "make the site reachable, then re-run" -- a list of content
+    # recommendations would imply the site was inspected and found wanting.
+    passed = {c.get("check_id") for o in outputs for c in o["checks"]
+              if c.get("status") == "pass"}
+    proactive_recs = generate_proactive_recommendations(findings, passed) if pages else []
+    monitoring = generate_monitoring_plan() if pages else []
 
     return {
         "site": site,
@@ -193,7 +215,7 @@ def compose(outputs: list[dict], site: str) -> dict:
             "site_type": site_type,
             "pages_sampled": pages,
             "coverage_note": coverage,
-            "headline": headline(findings, site),
+            "headline": headline(findings, site, pages),
         },
         "findings": findings,
         "inconclusive": inconclusive,
@@ -202,15 +224,34 @@ def compose(outputs: list[dict], site: str) -> dict:
     }
 
 
+def is_total_block(f: dict) -> bool:
+    """True when an access finding means nothing downstream could be observed.
+
+    Folding downstream findings into an access finding asserts they are caused
+    by it. That is only true when access is completely denied. A site that
+    blocks three of five retrieval crawlers is still being fetched by the other
+    two, so its missing breadcrumbs and missing dates are independent defects --
+    folding them would hide real problems behind a false causal claim.
+    """
+    si = f.get("severity_input") or {}
+    affected, sample = si.get("affected_count"), si.get("sample_size")
+    if isinstance(affected, int) and isinstance(sample, int) and sample > 0:
+        return affected >= sample
+    # No counts recorded means the check is inherently all-or-nothing -- the
+    # site was unreachable, or the edge rejected the crawler outright.
+    return True
+
+
 def dedupe(findings: list[dict]) -> list[dict]:
     """Merge findings that share a root cause.
 
     A sitewide access block makes every downstream check fail as a consequence.
     Reporting those as separate problems buries the one thing to fix.
     """
-    blocking_stages = {f["funnel_stage"] for f in findings
-                       if f["severity"] == "critical" and f["funnel_stage"] == "accessible"}
-    if not blocking_stages:
+    blockers = [f for f in findings
+                if f["severity"] == "critical" and f["funnel_stage"] == "accessible"
+                and is_total_block(f)]
+    if not blockers:
         return findings
 
     kept, folded = [], []
@@ -222,7 +263,7 @@ def dedupe(findings: list[dict]) -> list[dict]:
 
     if folded:
         for k in kept:
-            if k["funnel_stage"] == "accessible" and k["severity"] == "critical":
+            if k in blockers:
                 k["evidence"] += (
                     f" {len(folded)} downstream check(s) also failed "
                     f"({', '.join(sorted(set(x['check_id'] for x in folded)))}); these are "
@@ -232,10 +273,17 @@ def dedupe(findings: list[dict]) -> list[dict]:
     return kept
 
 
-def generate_proactive_recommendations(findings: list[dict]) -> list[dict]:
-    """Generate proactive recommendations, filtering out those covered by findings."""
-    
-    # Track which mechanisms are already covered by findings
+def generate_proactive_recommendations(findings: list[dict],
+                                       passed_checks: set | None = None) -> list[dict]:
+    """Generate proactive recommendations, dropping any the audit already settled.
+
+    A recommendation is dropped when its funnel stage already has a finding
+    (the finding is the more specific advice) and when a check has already
+    confirmed the thing exists -- telling a site to build a brand-facts page
+    directly under a report saying it has one reads as boilerplate, and
+    invites the reader to discount the rest.
+    """
+    passed_checks = passed_checks or set()
     covered_stages = set(f["funnel_stage"] for f in findings)
     
     all_recs = [
@@ -246,7 +294,8 @@ def generate_proactive_recommendations(findings: list[dict]) -> list[dict]:
             "mechanism": "strengthens fact selection at the 'trusted' and 'understood' stages",
             "priority": "high",
             "effort": "medium",
-            "exclude_if_stage": "trusted"  # Don't recommend if already have findings in trusted stage
+            "exclude_if_stage": "trusted",
+            "exclude_if_passed": "FC-05",
         },
         {
             "id": "R-002",
@@ -290,6 +339,9 @@ def generate_proactive_recommendations(findings: list[dict]) -> list[dict]:
     filtered_recs = []
     for rec in all_recs:
         exclude_stage = rec.pop("exclude_if_stage", None)
+        exclude_passed = rec.pop("exclude_if_passed", None)
+        if exclude_passed and exclude_passed in passed_checks:
+            continue
         # Include if no exclusion rule, or if the stage is not covered by findings
         if exclude_stage is None or exclude_stage not in covered_stages:
             filtered_recs.append(rec)
@@ -327,16 +379,37 @@ def generate_monitoring_plan() -> list[dict]:
     ]
 
 
-def headline(findings: list[dict], site: str) -> str:
+def headline(findings: list[dict], site: str, pages: int = 1) -> str:
+    if pages == 0:
+        # No findings because nothing was observed, which is the opposite of a
+        # clean bill of health. Saying "no defects detected" here would read as
+        # a pass to anyone skimming the first line of the report.
+        return (f"{site} could not be audited: no page in the sample returned a response, "
+                "so every check is inconclusive.")
     if not findings:
         return f"No blocking defects detected on {site} within the sampled pages."
     top = findings[0]
     crit = sum(1 for f in findings if f["severity"] == "critical")
     high = sum(1 for f in findings if f["severity"] == "high")
-    lead = f"{crit} critical and {high} high-severity" if crit else f"{high} high-severity"
+    if crit:
+        lead = f"{crit} critical and {high} high-severity"
+    elif high:
+        lead = f"{high} high-severity"
+    else:
+        lead = "none critical or high-severity"
+
+    # "Fixes further down the funnel cannot pay off" is a strong causal claim.
+    # It is true of a total block and false of, say, one noindexed search page,
+    # where the rest of the site is being read normally -- and stating it there
+    # tells the reader to stop work on findings that are worth fixing today.
+    if top["severity"] in ("critical", "high"):
+        why = (f" — it breaks the '{top['funnel_stage']}' stage, so fixes further "
+               "down the funnel cannot pay off until it is resolved")
+    else:
+        why = (f" — it is the earliest '{top['funnel_stage']}' stage issue, so it is "
+               "the cheapest place to start")
     return (f"{site}: {len(findings)} finding(s), {lead}. Start with {top['id']} "
-            f"({top['title']}) — it breaks the '{top['funnel_stage']}' stage, so fixes further "
-            "down the funnel cannot pay off until it is resolved.")
+            f"({top['title']}){why}.")
 
 
 def write_markdown_report(report: dict, md_path: str):
@@ -410,6 +483,43 @@ def write_markdown_report(report: dict, md_path: str):
         f.write("\n".join(lines))
 
 
+def validate_report(report: dict) -> list[str]:
+    """Check the report against the required shape in audit-report.schema.json.
+
+    Stdlib only -- no jsonschema dependency. Checks the required keys and the
+    closed enums, which is what actually breaks a consumer; it is not a full
+    JSON Schema implementation. Returns a list of human-readable problems.
+    """
+    problems = []
+    for key in ("site", "audited_at", "summary", "findings"):
+        if key not in report:
+            problems.append(f"report missing required key '{key}'")
+
+    for key in ("total_findings", "critical", "high", "medium"):
+        if key not in report.get("summary", {}):
+            problems.append(f"summary missing required key '{key}'")
+
+    severities = {"critical", "high", "medium", "low"}
+    for i, f in enumerate(report.get("findings", [])):
+        where = f.get("id", f"findings[{i}]")
+        for key in ("id", "title", "severity", "evidence", "suggested_action"):
+            if key not in f:
+                problems.append(f"{where} missing required key '{key}'")
+        if f.get("severity") not in severities:
+            problems.append(f"{where} has severity {f.get('severity')!r}, expected one of {sorted(severities)}")
+        action = f.get("suggested_action") or {}
+        for key in ("summary", "priority"):
+            if key not in action:
+                problems.append(f"{where}.suggested_action missing required key '{key}'")
+
+    counts = report.get("summary", {})
+    tallied = sum(1 for f in report.get("findings", []))
+    if counts.get("total_findings") != tallied:
+        problems.append(f"summary.total_findings={counts.get('total_findings')} but findings[] holds {tallied}")
+
+    return problems
+
+
 def main():
     p = argparse.ArgumentParser(description="Compose sub-skill outputs into one audit report.")
     p.add_argument("--checks-dir", required=True)
@@ -423,7 +533,14 @@ def main():
         sys.exit(1)
 
     report = compose(outputs, args.site)
-    
+
+    problems = validate_report(report)
+    if problems:
+        print("error: composed report violates audit-report.schema.json:", file=sys.stderr)
+        for msg in problems:
+            print(f"  - {msg}", file=sys.stderr)
+        sys.exit(1)
+
     # Write JSON report
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)

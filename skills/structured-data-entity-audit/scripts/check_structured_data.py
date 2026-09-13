@@ -20,6 +20,7 @@ import argparse
 import json
 import re
 import sys
+import time
 from datetime import datetime, timezone
 from urllib import parse, request
 
@@ -64,16 +65,101 @@ COMMON_NAMES = [
 ]
 
 
+# The same identity crawl-access uses to build the shared sample. Keeping one
+# user-agent across all five skills is not cosmetic: the sample is validated
+# with one UA and then re-fetched by each skill, so a different UA here means
+# the pages that were checked are not the pages that get measured. lemonde.fr
+# served 353 KB of content to the browser string and a 3 KB bot challenge to the
+# audit string, which is why 21 of its 25 "pages" looked empty. The honest
+# suffix is retained so the traffic remains attributable and the request is
+# never disguised.
+AUDIT_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+            " (+brand-ai-readiness-audit; read-only diagnostic)")
+
+
+# Markers left by common bot-management vendors on their challenge pages. Such a
+# page arrives with HTTP 200, so it passes every status check, and its contents
+# then get measured and attributed to the site. lemonde.fr serves a 3 KB F5
+# "Client Challenge" document for most URLs; auditing those reported that 21 of
+# 25 pages had no navigation, no readable answer and no dates.
+_CHALLENGE_TITLE_RE = re.compile(
+    r"<title[^>]*>\s*(?:just a moment|attention required|client challenge|"
+    r"checking your browser|please wait|security check|access denied|"
+    r"verifying you are human|pardon our interruption|bot verification|"
+    r"are you a robot|one moment, please)", re.IGNORECASE)
+
+_CHALLENGE_MARKER_RE = re.compile(
+    r"cf-browser-verification|__cf_chl|cf_chl_|/cdn-cgi/challenge-platform/|"
+    r"_Incapsula_Resource|distil_r_captcha|px-captcha|/_sec/cp_challenge/|"
+    r"datadome|awswaf|_fs-ch-", re.IGNORECASE)
+
+
+def is_bot_challenge(html: str) -> bool:
+    """True when a 200 response is a bot-management interstitial, not content.
+
+    The size ceiling keeps a real article that happens to mention one of these
+    strings from being discarded; interstitials are only a few kilobytes.
+    """
+    if not html or len(html) > 15_000:
+        return False
+    return bool(_CHALLENGE_TITLE_RE.search(html) or _CHALLENGE_MARKER_RE.search(html))
+
+
+# Wall-clock budget. urlopen's timeout is per-socket, so a slow site with a
+# large sample can overrun the marketplace's 5-minute ceiling even though no
+# single request misbehaved. When the deadline passes we stop fetching and
+# report over the pages actually retrieved -- degraded coverage, honestly
+# counted, rather than a run that blows the budget.
+_DEADLINE = None
+_CACHE: dict = {}
+
+
+def set_deadline(seconds: float) -> None:
+    global _DEADLINE
+    _DEADLINE = time.monotonic() + seconds
+
+
+def out_of_time() -> bool:
+    return _DEADLINE is not None and time.monotonic() >= _DEADLINE
+
+
+def clamp_timeout(timeout: int) -> float:
+    """Shrink the socket timeout so one request cannot outlive the budget.
+
+    Checking the deadline only at the top of the loop is not enough: a request
+    started one second before the deadline still gets the full socket timeout,
+    so the run overshoots by however long the slowest page takes to hang up.
+    """
+    if _DEADLINE is None:
+        return timeout
+    return max(2.0, min(float(timeout), _DEADLINE - time.monotonic()))
+
+
 def fetch_html(url: str, timeout: int) -> tuple[str | None, str | None]:
-    """Fetch HTML. Returns (html, error)."""
+    """Fetch HTML. Returns (html, error). Memoized: each URL is fetched once."""
+    if url in _CACHE:
+        return _CACHE[url]
+    if out_of_time():
+        return None, "budget exhausted before fetch"
+    timeout = clamp_timeout(timeout)
+    result = _fetch_html_uncached(url, timeout)
+    _CACHE[url] = result
+    return result
+
+
+def _fetch_html_uncached(url: str, timeout: int) -> tuple[str | None, str | None]:
     try:
         req = request.Request(url, headers={
-            'User-Agent': 'Mozilla/5.0 (compatible; brand-ai-readiness-audit/1.0; +https://example.com/audit)'
+            'User-Agent': AUDIT_UA
         })
         with request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             charset = resp.headers.get_content_charset() or 'utf-8'
-            return raw.decode(charset, errors='replace'), None
+            html = raw.decode(charset, errors='replace')
+            if is_bot_challenge(html):
+                return None, 'bot-management interstitial returned instead of page content'
+            return html, None
     except Exception as e:
         return None, f"{type(e).__name__}: {e}"
 
@@ -94,21 +180,48 @@ def extract_jsonld_blocks(html: str) -> list[tuple[str, dict | None, str | None]
     return blocks
 
 
+# URL shapes that stores use for a single item's detail page. Listing paths
+# like /collections/ and /category/ are deliberately excluded: they are
+# supposed to carry ItemList, not Product.
+PRODUCT_URL_RE = re.compile(r'/(?:products?|item|dp|sku|p)/[^/]+', re.IGNORECASE)
+
+_HEAD_TAG_RE = re.compile(r'<(?:meta|link)\b[^>]*>', re.IGNORECASE)
+_ATTR_RE = re.compile(r'([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
+
+
+def head_tag_attrs(html: str):
+    """Yield an attribute dict for every meta/link tag.
+
+    Isolates the tag first, then reads its attributes. Matching a key attribute
+    and its value in a single pattern requires allowing both attribute orders,
+    and that alternation combined with a lazy value group backtracks
+    catastrophically on real pages -- one large homepage took over nine minutes.
+    This is linear, and it handles arbitrary attribute order for free.
+    """
+    for tag in _HEAD_TAG_RE.findall(html):
+        attrs = {}
+        for name, dq, sq in _ATTR_RE.findall(tag):
+            attrs[name.lower()] = dq if dq else sq
+        yield attrs
+
+
+def tag_value(html: str, key_attr: str, key_value: str, want: str = 'content') -> str | None:
+    """Read `want` off the first meta/link tag whose key_attr equals key_value."""
+    for attrs in head_tag_attrs(html):
+        if attrs.get(key_attr, '').lower() == key_value and want in attrs:
+            return attrs[want]
+    return None
+
+
 def extract_opengraph(html: str) -> dict:
     """Extract Open Graph meta tags."""
     og = {}
-    pattern = r'<meta[^>]+property=["\']og:([^"\']+)["\'][^>]+content=["\'](.*?)["\']'
-    matches = re.findall(pattern, html, re.IGNORECASE)
-    for key, value in matches:
-        og[key] = value
-    
-    # Also try reversed order
-    pattern2 = r'<meta[^>]+content=["\'](.*?)["\'][^>]+property=["\']og:([^"\']+)["\']'
-    matches2 = re.findall(pattern2, html, re.IGNORECASE)
-    for value, key in matches2:
-        if key not in og:
-            og[key] = value
-    
+    for attrs in head_tag_attrs(html):
+        # Spec says og:* belongs on `property`, but `name` is common enough in
+        # the wild that ignoring it would report absent tags that are present.
+        key = attrs.get('property') or attrs.get('name') or ''
+        if key.lower().startswith('og:') and 'content' in attrs:
+            og.setdefault(key[3:], attrs['content'])
     return og
 
 
@@ -251,22 +364,24 @@ def extract_availability_from_visible(html: str) -> str | None:
 
 
 def check_name_collision_risk(brand_name: str) -> bool:
-    """Check if brand name is ambiguous/common."""
+    """Check whether the brand name collides with an existing common noun.
+
+    What makes a name ambiguous is that it is already a word with another
+    referent -- Apple, Delta, Summit -- so a retrieval system has to decide which
+    entity is meant. Length is unrelated to that and was previously the deciding
+    test: any single-word name under eight characters was called ambiguous, which
+    is precisely backwards. Coined short names like Zillow, Stripe and Kodak are
+    among the most distinctive identifiers in existence, and calling them a
+    collision risk raised a high-severity finding on most short-named brands.
+    """
     if not brand_name:
         return False
-    
-    name_lower = brand_name.lower().strip()
-    
-    # Check against common names
-    for common in COMMON_NAMES:
-        if common in name_lower or name_lower in common:
-            return True
-    
-    # Single common word names
-    if len(name_lower.split()) == 1 and len(name_lower) < 8:
-        return True
-    
-    return False
+
+    # Whole-word match only. Substring matching in both directions meant
+    # 'prime' flagged "Primer" and a two-letter name matched by being contained
+    # in an entry, neither of which is a name collision.
+    words = set(re.findall(r'[a-z]+', brand_name.lower()))
+    return bool(words & set(COMMON_NAMES))
 
 
 def extract_brand_descriptor(html: str) -> str | None:
@@ -276,13 +391,10 @@ def extract_brand_descriptor(html: str) -> str | None:
     clean = re.sub(r'<style[^>]*>.*?</style>', '', clean, flags=re.IGNORECASE | re.DOTALL)
     
     # Try meta description first
-    meta_desc = re.search(r'<meta[^>]+name=["\']description["\'][^>]+content=["\'](.*?)["\']', html, re.IGNORECASE)
-    if not meta_desc:
-        meta_desc = re.search(r'<meta[^>]+content=["\'](.*?)["\'][^>]+name=["\']description["\']', html, re.IGNORECASE)
-    
-    if meta_desc:
-        return meta_desc.group(1).strip()
-    
+    desc = tag_value(html, 'name', 'description')
+    if desc:
+        return desc.strip()
+
     return None
 
 
@@ -306,10 +418,14 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int, is
     product_pages = []
     article_pages = []
     
+    fetched_ok = 0
     for url in sample_urls:
+        if out_of_time():
+            break
         html, err = fetch_html(url, timeout)
         if err:
             continue
+        fetched_ok += 1
         
         # Extract JSON-LD
         jsonld_blocks = extract_jsonld_blocks(html)
@@ -341,25 +457,50 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int, is
                     if markup_avail and visible_avail and markup_avail != visible_avail:
                         markup_contradictions.append((url, 'availability', markup_avail, visible_avail))
                 
-                # Check for Organization on homepage
-                if is_homepage(url):
-                    org = find_organization(parsed)
-                    if org:
+                # Check for Organization
+                org = find_organization(parsed)
+                if org:
+                    # The organisation's own description is the brand's canonical
+                    # self-statement, and it should read the same wherever the
+                    # entity is declared.
+                    org_description = org.get('description')
+                    if isinstance(org_description, str) and org_description.strip():
+                        brand_descriptors.append(org_description.strip())
+                    if is_homepage(url):
                         org_on_homepage = org
                         brand_name = org.get('name')
                         org_sameAs = org.get('sameAs')
-        
+
         # Extract Open Graph
         og = extract_opengraph(html)
         if og:
             has_og = True
             if 'site_name' in og and not brand_name:
                 brand_name = og['site_name']
-        
-        # Extract brand descriptor
-        descriptor = extract_brand_descriptor(html)
-        if descriptor:
-            brand_descriptors.append(descriptor)
+    # Evidence must describe pages actually retrieved. If the budget cut the
+    # walk short, a claim over the intended sample would overstate coverage.
+    if fetched_ok:
+        pages_sampled = fetched_ok
+        sample_urls = sample_urls[:fetched_ok]
+
+    # Nothing was retrieved, so nothing was observed. Continuing would emit
+    # "absent across the sample" for every check, which reports an unreachable
+    # site as a site with defects -- the worst false positive this tool can
+    # produce, because it is indistinguishable from a real audit.
+    if fetched_ok == 0:
+        return {
+            'checks': [{
+                'check_id': 'SD-00',
+                'title': 'Pages retrievable for analysis',
+                'status': 'inconclusive',
+                'evidence': f'None of the {len(sample_urls)} URL(s) in the sample could be fetched '
+                            '(DNS failure, timeout, or the edge refused the request). No check in '
+                            'this skill could be evaluated.',
+            }],
+            'pages_sampled': 0,
+            'degraded': True,
+            'degraded_reason': 'no page in the shared sample could be retrieved',
+        }
     
     # SD-01: Expected structured data present
     expected = EXPECTED_TYPES.get(site_type, EXPECTED_TYPES['unknown'])
@@ -375,15 +516,24 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int, is
     if missing_types:
         # Calculate affected pages
         if 'Product' in missing_types and site_type == 'ecommerce':
-            affected = pages_sampled - len(product_pages)
+            # The denominator is pages that look like product detail pages, not
+            # every page in the sample. Subtracting the marked-up pages from the
+            # sample counts the homepage, the returns policy and the about page
+            # as product pages missing Product markup -- a number that is both
+            # wrong and unfixable, because those pages should not carry it.
+            candidates = [u for u in sample_urls if PRODUCT_URL_RE.search(parse.urlsplit(u).path)]
+            affected = len([u for u in candidates if u not in product_pages])
             checks.append({
                 'check_id': 'SD-01',
                 'title': 'Expected structured data present',
-                'status': 'fail',
-                'evidence': f'0/{affected} product pages contain Product JSON-LD ({affected} product pages in a {pages_sampled}-page sample).' if affected > 0 else f'Product type expected for ecommerce but absent across {pages_sampled}-page sample.',
+                'status': 'fail' if affected else 'inconclusive',
+                'evidence': (f'0/{len(candidates)} product detail pages in the {pages_sampled}-page '
+                             'sample contain Product JSON-LD.') if affected else
+                            (f'Product JSON-LD is absent, but no product detail page appeared in the '
+                             f'{pages_sampled}-page sample, so there was nothing to check it on.'),
                 'severity_input': {
                     'impact': 'degrades',
-                    'scope': 'sitewide' if affected > pages_sampled * 0.8 else 'section',
+                    'scope': 'section',
                     'affected_count': affected,
                     'sample_size': pages_sampled
                 },
@@ -417,7 +567,13 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int, is
                 'check_id': 'SD-01',
                 'title': 'Expected structured data present',
                 'status': 'fail',
-                'evidence': f'{", ".join(missing_types)} expected for site_type={site_type} but absent across {pages_sampled}-page sample.',
+                # Naming an unresolved site type as the justification reads as a
+                # non-reason ("expected for site_type=unknown"). Organization
+                # applies to any site that represents an entity, so say that.
+                'evidence': f'{", ".join(missing_types)} absent across the {pages_sampled}-page sample. '
+                            + (f'Expected for a {site_type} site.' if site_type != 'unknown'
+                               else 'Expected on any site that represents a named organisation, '
+                                    'regardless of site type.'),
                 'severity_input': {
                     'impact': 'degrades',
                     'scope': 'sitewide',
@@ -495,12 +651,24 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int, is
         })
     
     # SD-04: Organization entity defined
-    if not org_on_homepage:
+    if not org_on_homepage and 'Organization' in missing_types:
+        # SD-01 already reports Organization as absent everywhere, and the
+        # homepage is part of that sample. Raising SD-04 too would list one
+        # missing block as two problems with two separate fixes.
+        checks.append({
+            'check_id': 'SD-04',
+            'title': 'Organization entity defined',
+            'status': 'not_applicable',
+            'evidence': 'Organization is absent site-wide; reported once under SD-01 rather than '
+                        'again for the homepage specifically.'
+        })
+    elif not org_on_homepage:
         checks.append({
             'check_id': 'SD-04',
             'title': 'Organization entity defined',
             'status': 'fail',
-            'evidence': f'No Organization JSON-LD found on homepage.',
+            'evidence': f'Organization JSON-LD appears elsewhere on the site but not on the homepage, '
+                        f'which is the page most likely to be cited for brand facts.',
             'severity_input': {
                 'impact': 'degrades',
                 'scope': 'sitewide',
@@ -592,15 +760,21 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int, is
         })
     
     # SD-07: Brand descriptor is consistent
+    # Compares the Organization's own description, not each page's meta
+    # description. Per-page meta descriptions are supposed to differ -- reading
+    # them as competing brand descriptors reported 22 of 25 pages as an
+    # inconsistency on sites that were doing it correctly.
     if len(brand_descriptors) > 1:
         # Check for material differences
         unique_descriptors = set(d.lower().strip() for d in brand_descriptors)
         if len(unique_descriptors) > 1:
+            example = sorted(unique_descriptors)[:2]
             checks.append({
                 'check_id': 'SD-07',
                 'title': 'Canonical brand descriptor consistent',
                 'status': 'fail',
-                'evidence': f'Brand described in {len(unique_descriptors)} materially different ways across {pages_sampled} pages.',
+                'evidence': f'Organization.description differs between pages: "{example[0][:90]}" vs '
+                            f'"{example[1][:90]}" ({len(unique_descriptors)} distinct values across {pages_sampled} pages).',
                 'severity_input': {
                     'impact': 'degrades',
                     'scope': 'sampled',
@@ -618,14 +792,23 @@ def run_checks(urls: list[str], site_type: str, max_pages: int, timeout: int, is
                 'check_id': 'SD-07',
                 'title': 'Canonical brand descriptor consistent',
                 'status': 'pass',
-                'evidence': f'Brand descriptor consistent across {pages_sampled} pages.'
+                'evidence': f'Organization.description identical on all {len(brand_descriptors)} pages that declare it.'
             })
-    else:
+    elif brand_descriptors:
         checks.append({
             'check_id': 'SD-07',
             'title': 'Canonical brand descriptor consistent',
             'status': 'pass',
-            'evidence': f'Brand descriptor present ({pages_sampled} pages sampled).'
+            'evidence': f'Organization.description declared on one page in the {pages_sampled}-page sample; '
+                        'nothing contradicts it.'
+        })
+    else:
+        checks.append({
+            'check_id': 'SD-07',
+            'title': 'Canonical brand descriptor consistent',
+            'status': 'inconclusive',
+            'evidence': f'No Organization.description found in the {pages_sampled}-page sample, so descriptor '
+                        'consistency could not be assessed.'
         })
     
     return {
@@ -663,7 +846,11 @@ def main():
     parser.add_argument('--max-pages', type=int, default=25, help='Maximum pages to sample')
     parser.add_argument('--timeout', type=int, default=10, help='Request timeout in seconds')
     parser.add_argument('--urls-file', help='crawl-access-audit JSON holding the shared page sample')
+    parser.add_argument('--budget', type=float, default=60.0,
+                        help='Wall-clock seconds for fetching. Five skills share the 5-minute ceiling.')
     args = parser.parse_args()
+
+    set_deadline(args.budget)
     
     started_at = datetime.now(timezone.utc)
     
@@ -690,7 +877,9 @@ def main():
         'run': {
             'started_at': started_at.isoformat(),
             'finished_at': finished_at.isoformat(),
-            'pages_sampled': result['pages_sampled']
+            'pages_sampled': result['pages_sampled'],
+            'degraded': result.get('degraded', False),
+            **({'degraded_reason': result['degraded_reason']} if result.get('degraded_reason') else {})
         },
         'checks': result['checks']
     }

@@ -2,6 +2,7 @@
 name: audit-orchestrator
 description: Audit any website for the problems that stop AI assistants finding, citing, and correctly describing a brand, and for the on-site problems that make arriving visitors leave. Runs the crawl-access, render-extractability, structured-data-entity, freshness-corroboration and engagement sub-skills, then composes one prioritized audit report of findings with evidence, severity and fixes. Use this whenever someone asks why a brand is missing, outdated or misrepresented in ChatGPT, Gemini, Claude, Perplexity or Copilot, why their site is not cited by AI, whether a site is AI-ready or LLM-ready, or why AI referral traffic bounces. This is the entrypoint of the marketplace, so start here rather than calling sub-skills directly.
 license: MIT
+allowed-tools: Bash, Read, Write
 metadata:
   version: "1.0.0"
   role: entrypoint

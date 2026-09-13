@@ -34,7 +34,8 @@ def slugify(url):
     return re.sub(r"[^a-z0-9]+", "-", urlparse(url).netloc.lower()).strip("-") or "site"
 
 
-def run_script(skill, script, url, site_type, max_pages, timeout, out_path, urls_file=None):
+def run_script(skill, script, url, site_type, max_pages, timeout, out_path,
+               urls_file=None, budget=45.0):
     cmd = [
         sys.executable,
         str(ROOT / "skills" / skill / "scripts" / script),
@@ -42,12 +43,16 @@ def run_script(skill, script, url, site_type, max_pages, timeout, out_path, urls
         "--site-type", site_type,
         "--max-pages", str(max_pages),
         "--timeout", str(timeout),
+        "--budget", str(round(budget, 1)),
         "--out", str(out_path),
     ]
     if urls_file:
         cmd += ["--urls-file", str(urls_file)]
-    # Generous wall-clock ceiling so one hung skill cannot eat the 5-minute budget.
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    # The script stops fetching at --budget and reports over what it got. The
+    # subprocess ceiling sits above that purely as a backstop for a hang outside
+    # the fetch loop; a skill that hits it produces no output at all, which is
+    # strictly worse than a degraded-but-honest result.
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=budget + 30)
     if proc.returncode != 0:
         print(f"    ! {skill} exited {proc.returncode}: {proc.stderr.strip().splitlines()[-1:] or ''}")
         return False
@@ -64,15 +69,22 @@ def audit(url, args):
     site_type = args.site_type or "unknown"
     access_json = outdir / "crawl-access.json"
 
-    for skill, script, stem in SUBSKILLS:
+    for i, (skill, script, stem) in enumerate(SUBSKILLS):
         t0 = time.time()
         out_path = outdir / f"{stem}.json"
         # crawl-access builds the sample; everyone after it consumes the sample.
         urls_file = None if skill == "crawl-access-audit" else access_json
+        # Share what is left of the run budget across the skills that have not
+        # gone yet, rather than giving each a fixed slice. A fast crawl-access
+        # hands its unused seconds to whatever runs after it, so one slow site
+        # degrades gradually instead of the last skill in the list absorbing the
+        # entire overrun.
+        remaining = args.budget - (time.time() - started)
+        budget = max(15.0, remaining / (len(SUBSKILLS) - i))
         print(f"  {skill} ...", end=" ", flush=True)
         try:
             ok = run_script(skill, script, url, site_type, args.max_pages,
-                            args.timeout, out_path, urls_file)
+                            args.timeout, out_path, urls_file, budget)
         except subprocess.TimeoutExpired:
             print("TIMED OUT (skipped)")
             continue
@@ -113,6 +125,9 @@ def main():
     p.add_argument("--outdir", default="run")
     p.add_argument("--max-pages", type=int, default=25)
     p.add_argument("--timeout", type=int, default=12)
+    p.add_argument("--budget", type=float, default=240.0,
+                   help="Total fetch seconds shared by the five sub-skills. Held under "
+                        "the 5-minute ceiling with room for report composition.")
     p.add_argument("--site-type", choices=["ecommerce", "editorial", "saas",
                                            "local-business", "brochure", "unknown"],
                    help="Skip auto-classification and force this type.")
